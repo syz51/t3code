@@ -2782,7 +2782,11 @@ describe("UsageService", () => {
               .reduce((sum, bucket) => sum + bucket.totals.outputTokens, 0),
             19,
           );
-        }).pipe(Effect.provide(layerService({ prefix, home, settings })));
+        }).pipe(
+          Effect.provide(
+            layerService({ prefix, home, settings: withDefaultInstances(settings, "antigravity") }),
+          ),
+        );
       }),
   );
 
