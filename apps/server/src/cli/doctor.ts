@@ -199,7 +199,7 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
               const result = yield* maintenance.compact(databasePath, reportStep);
               const now = yield* Clock.monotonicTimeNanos;
               yield* Console.log(
-                `Done in ${formatElapsed(now - startedAt)}: ${formatBytes(result.beforeBytes)} -> ${formatBytes(result.afterBytes)}, ${result.deletedEventCount} superseded events removed, ${result.compactedTurnItemCount} settled turn items trimmed.`,
+                `Done in ${formatElapsed(now - startedAt)}: ${formatBytes(result.beforeBytes)} -> ${formatBytes(result.afterBytes)}, ${result.deletedEventCount} superseded ${result.deletedEventCount === 1 ? "event" : "events"} removed, ${result.compactedTurnItemCount} settled turn items trimmed.`,
               );
             }
             if (runAntigravity) {
