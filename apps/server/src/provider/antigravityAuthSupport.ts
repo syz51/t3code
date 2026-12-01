@@ -93,7 +93,6 @@ export interface AntigravityProfile {
   readonly geminiHome: string;
   readonly acpDirectory: string;
   readonly tokenPath: string;
-  readonly tempDirectory: string;
   readonly browserCommand: string;
   readonly caBundlePath?: string;
 }
@@ -185,7 +184,7 @@ export function isAntigravitySignInRequiredError(error: unknown): boolean {
 
 export interface AntigravityInstanceDirectories {
   readonly profile: string;
-  /** Short, dot-free temp root exported as TMPDIR/TEMP/TMP so unpack globs and POSIX SUN_LEN stay healthy. */
+  /** Per-process temp folders from earlier releases; the driver only sweeps leftovers here. */
   readonly runtimeTemp: string;
   /** Private dir inside stateDir for isolated helper profiles such as text generation (also sweeps legacy runtimeTemp). */
   readonly isolatedProfiles: string;
@@ -313,7 +312,6 @@ function antigravityEnvironment(
   profile: AntigravityProfile,
   baseEnv: NodeJS.ProcessEnv,
   auth: AntigravityAuthConfig,
-  runtimeTempDirectory?: string,
 ) {
   const environment: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
@@ -330,8 +328,6 @@ function antigravityEnvironment(
       : auth.authMethod === "agent-platform" && auth.apiKey
         ? { GOOGLE_API_KEY: auth.apiKey }
         : {};
-  // Each launch unpacks about 1 GB; use T3-owned temp so the driver can reclaim files after force-kill.
-  const tempDirectory = runtimeTempDirectory ?? profile.tempDirectory;
   return {
     ...environment,
     ...credential,
@@ -348,9 +344,6 @@ function antigravityEnvironment(
     AGY_CLI_DISABLE_AUTO_UPDATE: "true",
     BROWSER: profile.browserCommand,
     PYTHONUNBUFFERED: "1",
-    ...(profile.platform === "win32"
-      ? { TEMP: tempDirectory, TMP: tempDirectory }
-      : { TMPDIR: tempDirectory }),
   };
 }
 
@@ -500,45 +493,6 @@ const copyAntigravityUserConfigFiles = Effect.fn("copyAntigravityUserConfigFiles
   },
 );
 
-const ensurePrivatePosixDirectory = Effect.fn("ensurePrivatePosixDirectory")(function* (
-  directory: string,
-  expectedUid: number | undefined,
-) {
-  const fs = yield* FileSystem.FileSystem;
-  yield* fs
-    .makeDirectory(directory, { recursive: true, mode: 0o700 })
-    .pipe(
-      Effect.mapError(() =>
-        authSupportError("The Antigravity profile directory could not be created."),
-      ),
-    );
-  const isSymlink = yield* fs.readLink(directory).pipe(
-    Effect.as(true),
-    Effect.orElseSucceed(() => false),
-  );
-  const info = yield* fs
-    .stat(directory)
-    .pipe(
-      Effect.mapError(() =>
-        authSupportError("The Antigravity profile directory could not be verified."),
-      ),
-    );
-  if (
-    isSymlink ||
-    info.type !== "Directory" ||
-    (expectedUid !== undefined && Option.isSome(info.uid) && info.uid.value !== expectedUid)
-  ) {
-    return yield* authSupportError("The Antigravity runtime temp directory is not private.");
-  }
-  yield* fs
-    .chmod(directory, 0o700)
-    .pipe(
-      Effect.mapError(() =>
-        authSupportError("The Antigravity profile directory permissions could not be set."),
-      ),
-    );
-});
-
 const resolveLinuxCaBundlePath = Effect.fn("resolveLinuxCaBundlePath")(function* (
   platform: NodeJS.Platform,
   baseEnv: NodeJS.ProcessEnv,
@@ -621,7 +575,6 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
   readonly platform?: NodeJS.Platform;
   readonly auth?: AntigravityAuthConfig;
   readonly userHome?: string;
-  readonly tempDirectory?: string;
   /** Skip user config/hooks/MCP links so helper sessions stay isolated while using native OS keyring auth. */
   readonly skipUserConfigLinks?: boolean;
 }) {
@@ -648,7 +601,6 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
     ));
   const geminiHome = path.resolve(input.profileDirectory);
   const acpDirectory = path.join(geminiHome, "antigravity-acp");
-  const tempDirectory = input.tempDirectory ?? path.join(acpDirectory, "tmp");
   const browserHelperScriptPath = path.join(acpDirectory, "browser-helper.ps1");
   const helperExecutable =
     platform === "win32" ? runtimeExecutablePath.replaceAll("\\", "/") : runtimeExecutablePath;
@@ -703,7 +655,6 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
     geminiHome,
     acpDirectory,
     tokenPath: path.join(acpDirectory, "acp_token.json"),
-    tempDirectory,
     browserCommand,
     ...(caBundlePath === undefined ? {} : { caBundlePath }),
   };
@@ -818,23 +769,6 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
         );
     }
   }
-  if (platform === "win32") {
-    yield* fs
-      .makeDirectory(tempDirectory, { recursive: true, mode: 0o700 })
-      .pipe(
-        Effect.mapError(() =>
-          authSupportError("The Antigravity profile directory could not be created."),
-        ),
-      );
-  } else {
-    const currentUid = yield* HostProcess.UserId;
-    const tempParent = path.dirname(tempDirectory);
-    const tempGrandparent = path.dirname(tempParent);
-    if (tempGrandparent === "/tmp" || tempGrandparent === "/private/tmp") {
-      yield* ensurePrivatePosixDirectory(tempParent, currentUid);
-    }
-    yield* ensurePrivatePosixDirectory(tempDirectory, currentUid);
-  }
   yield* fs
     .writeFileString(path.join(acpDirectory, "settings.json"), antigravityProfileSettings(auth))
     .pipe(
@@ -869,7 +803,6 @@ export function buildAntigravityAcpSpawnInput(input: {
   readonly cwd: string;
   readonly baseEnv?: NodeJS.ProcessEnv;
   readonly auth?: AntigravityAuthConfig;
-  readonly runtimeTempDirectory?: string;
   readonly skipPermissions?: boolean;
 }): AcpSessionRuntime.AcpSpawnInput {
   return {
@@ -888,7 +821,6 @@ export function buildAntigravityAcpSpawnInput(input: {
       input.profile,
       input.baseEnv ?? process.env,
       input.auth ?? ANTIGRAVITY_PERSONAL_AUTH,
-      input.runtimeTempDirectory,
     ),
     extendEnv: false,
   };

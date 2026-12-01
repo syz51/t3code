@@ -1,10 +1,8 @@
 import type {
-  OrchestrationV2UserInputQuestion,
   ProviderApprovalOption,
   ProviderUserInputAnswers,
   UserInputQuestion,
 } from "@t3tools/contracts";
-import { TrimmedNonEmptyString } from "@t3tools/contracts";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import {
@@ -21,6 +19,8 @@ import {
   ACP_RAW_INPUT_PATH_KEYS,
   acpChangedPathsOfToolCall,
 } from "@t3tools/provider-acp/server/clientPolicy";
+import type { AcpAdapterV2Flavor } from "@t3tools/provider-acp/server/adapter";
+import { parseElicitationForm } from "@t3tools/provider-acp/server/elicitationForm";
 import {
   extractMcpToolCallIdentity,
   type AcpToolCallState,
@@ -149,287 +149,6 @@ function questionLabel(option: EffectAcpSchema.PermissionOption): string {
   return boundQuestionText(option.name.trim() || option.optionId, QUESTION_LABEL_LIMIT);
 }
 
-const AntigravityElicitationFormSchema = Schema.Struct({
-  properties: Schema.Record(Schema.String, Schema.Unknown),
-  required: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
-});
-const isAntigravityElicitationFormSchema = Schema.is(AntigravityElicitationFormSchema);
-const AntigravityChoiceOption = Schema.Struct({
-  const: TrimmedNonEmptyString,
-  title: TrimmedNonEmptyString,
-  description: Schema.optional(Schema.NullOr(Schema.String)),
-});
-const isAntigravitySingleChoiceField = Schema.is(
-  Schema.Struct({
-    type: Schema.Literal("string"),
-    title: TrimmedNonEmptyString,
-    description: Schema.optional(Schema.NullOr(Schema.String)),
-    oneOf: Schema.NonEmptyArray(AntigravityChoiceOption),
-  }),
-);
-const isAntigravityMultiChoiceField = Schema.is(
-  Schema.Struct({
-    type: Schema.Literal("array"),
-    title: TrimmedNonEmptyString,
-    description: Schema.optional(Schema.NullOr(Schema.String)),
-    items: Schema.Struct({
-      anyOf: Schema.NonEmptyArray(AntigravityChoiceOption),
-    }),
-  }),
-);
-const isAntigravityPlainTextField = Schema.is(
-  Schema.Struct({
-    type: Schema.Literal("string"),
-    title: Schema.optional(Schema.NullOr(Schema.String)),
-    description: Schema.optional(Schema.NullOr(Schema.String)),
-  }),
-);
-
-const ANTIGRAVITY_QUESTION_ID = /^q\d+$/;
-const ANTIGRAVITY_OTHER_SUFFIX = "_other";
-const ATTACHMENT_REFERENCE_PATTERN = /^Attached (?:image|file) "(?:\\.|[^"\\\r\n])*": "/;
-
-function splitQuestionAttachments(value: string) {
-  const marker = value.indexOf("\n\n");
-  if (marker < 0) return undefined;
-  const suffix = value.slice(marker);
-  if (!ATTACHMENT_REFERENCE_PATTERN.test(suffix.slice(2))) return undefined;
-  return { prefix: value.slice(0, marker), suffix };
-}
-
-function isPlainStringProperty(field: unknown): field is {
-  readonly type: "string";
-  readonly title?: string | null;
-  readonly description?: string | null;
-} {
-  if (!isAntigravityPlainTextField(field)) return false;
-  const record: Readonly<Record<string, unknown>> = field;
-  return (
-    record.enum == null && record.oneOf == null && record.anyOf == null && record.items == null
-  );
-}
-
-/**
- * Antigravity 1.5's `ask_question` sends `qN` (with the question text in `title`) plus an optional
- * `qN_other` free-text companion. Fold each pair into one T3 question so clients show a single
- * question with an "Other" input instead of two steps, and map human-readable labels back to `const`.
- */
-export function extractAntigravityElicitationForm(
-  request: EffectAcpSchema.CreateElicitationRequest,
-):
-  | {
-      readonly questions: ReadonlyArray<OrchestrationV2UserInputQuestion>;
-      readonly respond: (
-        answers: ProviderUserInputAnswers,
-      ) => EffectAcpSchema.CreateElicitationResponse;
-    }
-  | undefined {
-  if (request.mode !== "form" || !isAntigravityElicitationFormSchema(request.requestedSchema)) {
-    return undefined;
-  }
-  const { properties, required: requiredKeys } = request.requestedSchema;
-  const required = new Set(requiredKeys ?? []);
-  const entries = Object.entries(properties);
-  if (entries.length === 0) return undefined;
-
-  type ParsedOption = {
-    readonly constValue: string;
-    readonly submittedValue: string;
-    readonly label: string;
-    readonly description: string;
-    readonly explicitValue: string | undefined;
-  };
-  type ParsedQuestion = {
-    readonly id: string;
-    readonly companionId: string | undefined;
-    readonly multiSelect: boolean;
-    readonly title: string;
-    readonly description: string | undefined;
-    readonly options: ReadonlyArray<ParsedOption>;
-  };
-
-  const parsed: Array<ParsedQuestion> = [];
-  let choiceCount = 0;
-
-  for (const [id, field] of entries) {
-    if (!ANTIGRAVITY_QUESTION_ID.test(id)) {
-      const owner = id.endsWith(ANTIGRAVITY_OTHER_SUFFIX)
-        ? id.slice(0, -ANTIGRAVITY_OTHER_SUFFIX.length)
-        : undefined;
-      if (
-        owner === undefined ||
-        !ANTIGRAVITY_QUESTION_ID.test(owner) ||
-        !Object.hasOwn(properties, owner)
-      ) {
-        return undefined;
-      }
-      continue;
-    }
-    const companionId = `${id}${ANTIGRAVITY_OTHER_SUFFIX}`;
-    const hasCompanion = Object.hasOwn(properties, companionId);
-    if (hasCompanion) {
-      if (required.has(id) || required.has(companionId)) return undefined;
-      if (!isPlainStringProperty(properties[companionId])) return undefined;
-    }
-
-    const rawChoices = isAntigravitySingleChoiceField(field)
-      ? {
-          multiSelect: false,
-          title: field.title,
-          description: field.description,
-          items: field.oneOf,
-        }
-      : isAntigravityMultiChoiceField(field)
-        ? {
-            multiSelect: true,
-            title: field.title,
-            description: field.description,
-            items: field.items.anyOf,
-          }
-        : isPlainStringProperty(field) && field.title?.trim()
-          ? { multiSelect: false, title: field.title, description: field.description, items: [] }
-          : undefined;
-    if (rawChoices === undefined) return undefined;
-
-    const seenConst = new Set<string>();
-    const labelCounts = new Map<string, number>();
-    const normalizedItems = rawChoices.items.map((option) => {
-      const label = boundQuestionText(option.title.trim(), QUESTION_LABEL_LIMIT);
-      const description = option.description?.trim()
-        ? boundQuestionText(option.description.trim(), QUESTION_LABEL_LIMIT)
-        : label;
-      return { constValue: option.const, label, description };
-    });
-    for (const item of normalizedItems) {
-      if (seenConst.has(item.constValue)) return undefined;
-      seenConst.add(item.constValue);
-      labelCounts.set(item.label, (labelCounts.get(item.label) ?? 0) + 1);
-    }
-    const hasDuplicateLabels = [...labelCounts.values()].some((count) => count > 1);
-    const options: ParsedOption[] = normalizedItems.map((item) => ({
-      ...item,
-      explicitValue: hasDuplicateLabels ? item.constValue : undefined,
-      submittedValue: hasDuplicateLabels ? item.constValue : item.label,
-    }));
-    if (options.length > 0) choiceCount += 1;
-    parsed.push({
-      id,
-      companionId: hasCompanion ? companionId : undefined,
-      multiSelect: rawChoices.multiSelect,
-      title: rawChoices.title.trim(),
-      description: rawChoices.description?.trim() || undefined,
-      options,
-    });
-  }
-
-  if (choiceCount === 0) return undefined;
-
-  const questions: OrchestrationV2UserInputQuestion[] = parsed.map((item, index) => {
-    const hasDistinctDescription =
-      item.description !== undefined && item.description !== item.title;
-    return {
-      id: item.id,
-      header: hasDistinctDescription
-        ? boundQuestionText(item.title, QUESTION_LABEL_LIMIT)
-        : parsed.length === 1
-          ? "Question"
-          : `Question ${index + 1}`,
-      question: boundQuestionText(
-        hasDistinctDescription ? item.description : item.title,
-        TOOL_TEXT_LIMIT,
-      ),
-      options: item.options.map((option) => ({
-        label: option.label,
-        description: option.description,
-        ...(option.explicitValue === undefined ? {} : { value: option.explicitValue }),
-      })),
-      ...(item.multiSelect ? { multiSelect: true } : {}),
-      allowCustomAnswer: item.companionId !== undefined || item.options.length === 0,
-    };
-  });
-
-  return {
-    questions,
-    respond: (answers) => {
-      const contentEntries: Array<[string, EffectAcpSchema.ElicitationContentValue]> = [];
-      for (const item of parsed) {
-        const answer = Object.hasOwn(answers, item.id) ? answers[item.id] : undefined;
-        const optionBySubmitted = new Map(
-          item.options.map((option) => [option.submittedValue, option]),
-        );
-
-        if (item.options.length === 0) {
-          if (typeof answer !== "string" || answer.trim().length === 0) return { action: "cancel" };
-          contentEntries.push([item.id, answer]);
-          continue;
-        }
-
-        if (item.multiSelect) {
-          if (Array.isArray(answer)) {
-            const selected: string[] = [];
-            const seen = new Set<string>();
-            const attachments: string[] = [];
-            for (const entry of answer) {
-              if (typeof entry !== "string") return { action: "cancel" };
-              const matched = optionBySubmitted.get(entry);
-              if (matched !== undefined) {
-                if (!seen.has(matched.constValue)) {
-                  seen.add(matched.constValue);
-                  selected.push(matched.constValue);
-                }
-              } else if (ATTACHMENT_REFERENCE_PATTERN.test(entry)) {
-                attachments.push(entry);
-              } else {
-                return { action: "cancel" };
-              }
-            }
-            if (selected.length === 0 && attachments.length === 0) return { action: "cancel" };
-            if (selected.length > 0) contentEntries.push([item.id, selected]);
-            if (attachments.length > 0) {
-              if (item.companionId === undefined) {
-                if (selected.length === 0) return { action: "cancel" };
-              } else {
-                contentEntries.push([item.companionId, attachments.join("\n")]);
-              }
-            }
-            continue;
-          }
-          if (
-            typeof answer !== "string" ||
-            answer.trim().length === 0 ||
-            item.companionId === undefined
-          ) {
-            return { action: "cancel" };
-          }
-          contentEntries.push([item.companionId, answer]);
-          continue;
-        }
-
-        if (typeof answer !== "string") return { action: "cancel" };
-        const exact = optionBySubmitted.get(answer);
-        if (exact !== undefined) {
-          contentEntries.push([item.id, exact.constValue]);
-          continue;
-        }
-        if (answer.trim().length === 0) return { action: "cancel" };
-        const split = splitQuestionAttachments(answer);
-        const attached = split === undefined ? undefined : optionBySubmitted.get(split.prefix);
-        if (item.companionId !== undefined) {
-          if (attached !== undefined && split !== undefined) {
-            contentEntries.push([item.id, attached.constValue]);
-            contentEntries.push([item.companionId, `${attached.label}${split.suffix}`]);
-          } else {
-            contentEntries.push([item.companionId, answer]);
-          }
-        } else {
-          return { action: "cancel" };
-        }
-      }
-      return { action: "accept", content: Object.fromEntries(contentEntries) };
-    },
-  };
-}
-
 export function extractAntigravityUserInputQuestion(
   request: EffectAcpSchema.RequestPermissionRequest,
 ): UserInputQuestion | undefined {
@@ -458,6 +177,75 @@ export function extractAntigravityUserInputQuestion(
   };
 }
 
+const isAskQuestionForm = Schema.is(
+  Schema.Struct({ properties: Schema.Record(Schema.String, Schema.Unknown) }),
+);
+const isAskQuestionField = Schema.is(
+  Schema.Struct({ title: Schema.String, description: Schema.optional(Schema.String) }),
+);
+const isOtherField = Schema.is(
+  Schema.Struct({ type: Schema.Literal("string"), title: Schema.Literal("Other") }),
+);
+const ASK_QUESTION_ID = /^q\d+$/;
+
+/**
+ * agy's ask_question sends each question as choice `qN` with an "Other" text field `qN_other`,
+ * the question in the field's title, keys in lexical order (q1, q10, q2), and a count in the
+ * message.
+ */
+export const extractAntigravityElicitationForm: NonNullable<
+  AcpAdapterV2Flavor["extractElicitationForm"]
+> = (request) => {
+  if (request.mode !== "form" || !isAskQuestionForm(request.requestedSchema)) return undefined;
+  const form = parseElicitationForm(request.requestedSchema, request.message);
+  if (form === undefined) return undefined;
+  const { properties } = request.requestedSchema;
+  // The shared parser folds a single choice's `qN_other`; fold a multi-select's here too.
+  const multiSelectValues = new Map(
+    form.questions.flatMap((question) =>
+      question.multiSelect && isOtherField(properties[`${question.id}_other`])
+        ? [[question.id, new Set(question.options.map((option) => option.value ?? option.label))]]
+        : [],
+    ),
+  );
+  const folded = new Set([...multiSelectValues.keys()].map((id) => `${id}_other`));
+  const visible = form.questions.filter((question) => !folded.has(question.id));
+  const ordered = visible.every((question) => ASK_QUESTION_ID.test(question.id))
+    ? visible.toSorted((left, right) => Number(left.id.slice(1)) - Number(right.id.slice(1)))
+    : visible;
+  const questions = ordered.map((parsed, index) => {
+    const question = multiSelectValues.has(parsed.id)
+      ? { ...parsed, allowCustomAnswer: true }
+      : parsed;
+    const field = properties[question.id];
+    if (!isAskQuestionField(field) || field.description?.trim() || !field.title.trim()) {
+      return question;
+    }
+    return { ...question, header: `Question ${index + 1}`, question: field.title.trim() };
+  });
+  return {
+    questions,
+    respond: (answers) => {
+      // Typed text and attachment references (appended to the selection) go to `qN_other`.
+      const prepared: Record<string, unknown> = { ...answers };
+      for (const [id, values] of multiSelectValues) {
+        const answer = answers[id];
+        const extra =
+          typeof answer === "string"
+            ? [answer]
+            : Array.isArray(answer)
+              ? answer.filter((item) => !values.has(item))
+              : [];
+        if (extra.length === 0) continue;
+        const selected = Array.isArray(answer) ? answer.filter((item) => values.has(item)) : [];
+        prepared[id] = selected.length > 0 ? selected : undefined;
+        prepared[`${id}_other`] = extra.join("\n");
+      }
+      const content = form.content(prepared);
+      return content === undefined ? { action: "cancel" } : { action: "accept", content };
+    },
+  };
+};
 export function makeAntigravityUserInputResponse(
   request: EffectAcpSchema.RequestPermissionRequest,
   answers: ProviderUserInputAnswers,

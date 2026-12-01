@@ -381,8 +381,8 @@ export function makeAntigravityAcpAdapterFlavor(
       : {
           extractProposedPlanMarkdown: (toolCall) =>
             extractAntigravityProposedPlanMarkdown(toolCall, profileDirectory),
-          watchPromptOutcome: (sessionId: string) =>
-            watchAntigravityPromptOutcome(profileDirectory, sessionId),
+          watchPromptOutcome: (sessionId, turnStart) =>
+            watchAntigravityPromptOutcome(profileDirectory, sessionId, turnStart),
           subagentsOutlivingPrompt: ({ sessionId, nativeTaskIds }) =>
             readAntigravityChildrenAtWork({
               profileDirectory,
