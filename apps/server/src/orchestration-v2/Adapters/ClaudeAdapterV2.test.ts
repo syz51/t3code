@@ -16169,7 +16169,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       });
       assert.deepEqual(harness.liveSelectionChanges, [
         { model: "claude-sonnet-4-6" },
-        { effortLevel: "high", fastMode: null, ultracode: null },
+        { fastMode: null, ultracode: null },
       ]);
       yield* harness.runtime.startTurn(
         yield* wakeModelChangeTurn(harness, "settled", 2, "claude-sonnet-4-6"),
@@ -16236,9 +16236,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       assert.equal(changesAtOffer.at(-1), 4);
       assert.deepEqual(harness.liveSelectionChanges, [
         { model: "claude-sonnet-4-6" },
-        { effortLevel: "high", fastMode: null, ultracode: null },
+        { fastMode: null, ultracode: null },
         { model: "claude-opus-5-5" },
-        { effortLevel: "medium", fastMode: false, ultracode: null },
+        { fastMode: false, ultracode: null },
       ]);
     }).pipe(Effect.provide(wakeModelChangeLayer)),
   );
@@ -16252,7 +16252,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       );
       assert.deepEqual(harness.liveSelectionChanges, [
         { model: "claude-sonnet-4-6" },
-        { effortLevel: "high", fastMode: null, ultracode: null },
+        { fastMode: null, ultracode: null },
       ]);
       yield* harness.offerAndWait(wakeResult);
       yield* harness.awaitTerminal(2);
@@ -16294,9 +16294,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         yield* harness.awaitTerminal(3);
         assert.deepEqual(harness.liveSelectionChanges, [
           { model: "claude-sonnet-4-6" },
-          { effortLevel: "high", fastMode: null, ultracode: null },
+          { fastMode: null, ultracode: null },
           { model: "claude-sonnet-4-6" },
-          { effortLevel: "high", fastMode: null, ultracode: null },
+          { fastMode: null, ultracode: null },
         ]);
       }).pipe(Effect.provide(wakeModelChangeLayer)),
   );
@@ -16338,7 +16338,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         assert.deepEqual(harness.liveSelectionChanges, [
           { model: "claude-sonnet-4-6" },
           { model: "claude-sonnet-4-6" },
-          { effortLevel: "high", fastMode: null, ultracode: null },
+          { fastMode: null, ultracode: null },
         ]);
       }).pipe(Effect.provide(wakeModelChangeLayer)),
   );
