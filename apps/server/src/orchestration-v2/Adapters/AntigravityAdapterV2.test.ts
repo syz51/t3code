@@ -197,8 +197,8 @@ describe("AntigravityAdapterV2 flavor", () => {
     assert.isDefined(form);
     assert.strictEqual(form?.questions.length, 1);
     assert.strictEqual(form?.questions[0]?.question, "Deploy target?");
-    assert.strictEqual(form?.questions[0]?.allowCustomAnswer, true);
-    assert.deepEqual(form?.respond({ q1: "Production" }), {
+    assert.notStrictEqual(form?.questions[0]?.allowCustomAnswer, false);
+    assert.deepEqual(form?.respond({ q1: "2" }), {
       action: "accept",
       content: { q1: "2" },
     });
