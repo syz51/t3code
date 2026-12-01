@@ -1685,6 +1685,9 @@ it.layer(
                 }),
               ),
               Layer.mock(ProjectService.ProjectService)({}),
+              Layer.mock(T3ProjectFileLoader.T3ProjectFileLoader)({
+                load: () => Effect.succeedNone,
+              }),
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
                 getThreadShell: () => Effect.succeed(null),
               }),
