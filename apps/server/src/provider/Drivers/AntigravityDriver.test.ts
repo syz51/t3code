@@ -381,7 +381,8 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         version: "1.5.20",
         slashCommands: [{ name: "compact" }],
       });
-      expect(h.launches.filter((launch) => launch.agent)).toEqual([]);
+      // Fork's snapshot.refresh probes CLI usage limits (`agy -p /usage`), not the ACP server.
+      expect(h.launches.filter((launch) => launch.agent && launch.args[0] === "acp")).toEqual([]);
 
       const otherSignIn = yield* makeHarness({
         statusCache: (instanceId) => saved(instanceId, "gemini-api-key"),
