@@ -196,7 +196,6 @@
         "@t3tools/provider-core": "workspace:*",
         "@t3tools/provider-cursor": "workspace:*",
         "@t3tools/provider-fx": "workspace:*",
-        "@t3tools/provider-grok": "workspace:*",
         "@t3tools/provider-kiro": "workspace:*",
         "@t3tools/provider-muse": "workspace:*",
         "@t3tools/provider-opencode": "workspace:*",
@@ -305,6 +304,7 @@
         "canvas-confetti": "1.9.4",
         "class-variance-authority": "^0.7.1",
         "culori": "^4.0.2",
+        "diff": "9.0.0",
         "dompurify": "^3.4.17",
         "effect": "catalog:",
         "entities": "8.1.0",
@@ -442,7 +442,6 @@
         "@t3tools/provider-core": "workspace:*",
         "@t3tools/provider-cursor": "workspace:*",
         "@t3tools/provider-fx": "workspace:*",
-        "@t3tools/provider-grok": "workspace:*",
         "@t3tools/provider-kiro": "workspace:*",
         "@t3tools/provider-muse": "workspace:*",
         "@t3tools/provider-opencode": "workspace:*",
@@ -606,24 +605,6 @@
     },
     "packages/provider-fx": {
       "name": "@t3tools/provider-fx",
-      "dependencies": {
-        "@t3tools/contracts": "workspace:*",
-        "@t3tools/provider-acp": "workspace:*",
-        "@t3tools/provider-core": "workspace:*",
-        "@t3tools/shared": "workspace:*",
-        "effect": "catalog:",
-      },
-      "devDependencies": {
-        "@effect/platform-node": "catalog:",
-        "@effect/vitest": "catalog:",
-        "@t3tools/provider-testing": "workspace:*",
-        "@types/node": "catalog:",
-        "effect-acp": "workspace:*",
-        "vite-plus": "catalog:",
-      },
-    },
-    "packages/provider-grok": {
-      "name": "@t3tools/provider-grok",
       "dependencies": {
         "@t3tools/contracts": "workspace:*",
         "@t3tools/provider-acp": "workspace:*",
@@ -1065,17 +1046,18 @@
     "gt-i18n@1.0.40": "patches/gt-i18n@1.0.40.patch",
     "mdast-util-to-hast@13.2.1": "patches/mdast-util-to-hast@13.2.1.patch",
     "@alchemy.run/test@2.0.0-beta.85": "patches/@alchemy.run__test@2.0.0-beta.85.patch",
-    "@vitest/browser@5.1.1": "patches/@vitest__browser@5.1.1.patch",
+    "knip@6.34.0": "patches/knip@6.34.0.patch",
     "@effect/platform-node-shared@4.1.6": "patches/@effect__platform-node-shared@4.1.6.patch",
     "@clerk/expo-native-components@0.4.8": "patches/@clerk__expo-native-components@0.4.8.patch",
+    "@vitest/browser@5.1.1": "patches/@vitest__browser@5.1.1.patch",
     "expo-modules-core@58.1.0": "patches/expo-modules-core@58.1.0.patch",
-    "@react-native/normalize-colors@0.88.1": "patches/@react-native__normalize-colors@0.88.1.patch",
     "expo-network@58.0.5": "patches/expo-network@58.0.5.patch",
-    "micromark@4.0.2": "patches/micromark@4.0.2.patch",
+    "@react-native/normalize-colors@0.88.1": "patches/@react-native__normalize-colors@0.88.1.patch",
     "expo-audio@58.0.12": "patches/expo-audio@58.0.12.patch",
     "micromark-extension-llm-math@3.1.0": "patches/micromark-extension-llm-math@3.1.0.patch",
     "react-native-reanimated@4.8.0": "patches/react-native-reanimated@4.8.0.patch",
     "@generaltranslation/icu@0.1.2": "patches/@generaltranslation__icu@0.1.2.patch",
+    "micromark@4.0.2": "patches/micromark@4.0.2.patch",
     "dbus-next@0.10.2": "patches/dbus-next@0.10.2.patch",
     "@react-navigation/native-stack@7.21.0": "patches/@react-navigation%2Fnative-stack@7.21.0.patch",
     "app-builder-lib@26.16.1": "patches/app-builder-lib@26.16.1.patch",
@@ -2641,8 +2623,6 @@
     "@t3tools/provider-cursor": ["@t3tools/provider-cursor@workspace:packages/provider-cursor"],
 
     "@t3tools/provider-fx": ["@t3tools/provider-fx@workspace:packages/provider-fx"],
-
-    "@t3tools/provider-grok": ["@t3tools/provider-grok@workspace:packages/provider-grok"],
 
     "@t3tools/provider-kiro": ["@t3tools/provider-kiro@workspace:packages/provider-kiro"],
 
@@ -5335,6 +5315,8 @@
     "@t3tools/mobile/@t3tools/mobile-source-text": ["@t3tools/mobile-source-text@file:apps/mobile/modules/t3-source-text", { "peerDependencies": { "react": "*", "react-native": "*" } }],
 
     "@t3tools/mobile/@t3tools/mobile-terminal-native": ["@t3tools/mobile-terminal-native@file:apps/mobile/modules/t3-terminal", {}],
+
+    "@t3tools/web/diff": ["diff@9.0.0", "", {}, "sha512-svtcdpS8CgJyqAjEQIXdb3OjhFVVYjzGAPO8WGCmRbrml64SPw/jJD4GoE98aR7r25A0XcgrK3F02yw9R/vhQw=="],
 
     "@tailwindcss/node/magic-string": ["magic-string@0.30.21", "", { "dependencies": { "@jridgewell/sourcemap-codec": "1.6.0" } }, "sha512-vd2F4YUyEXKGcLHoq+TEyCjxueSeHnFxyyjNp80yg0XV4vUhnDer/lvvlqM/arB5bXQN5K2/3oinyCRyx8T2CQ=="],
 

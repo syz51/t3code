@@ -53,7 +53,6 @@ describe("Antigravity process environment", () => {
     geminiHome: "/t3/userdata/providers/antigravity/profile",
     acpDirectory: "/t3/userdata/providers/antigravity/profile/antigravity-acp",
     tokenPath: "/t3/userdata/providers/antigravity/profile/antigravity-acp/acp_token.json",
-    tempDirectory: "/t3/userdata/providers/antigravity/profile/antigravity-acp/tmp",
     browserCommand: "managed-browser-helper",
   };
 
@@ -61,6 +60,7 @@ describe("Antigravity process environment", () => {
     const baseEnv = {
       HOME: "/home/developer",
       PATH: "/usr/bin",
+      TMPDIR: "/var/folders/xy/T/",
       GEMINI_API_KEY: "do-not-use-api-billing",
       google_api_key: "case-insensitive-api-key",
       GOOGLE_CLOUD_PROJECT: "do-not-use-project",
@@ -104,6 +104,7 @@ describe("Antigravity process environment", () => {
       env: {
         HOME: "/home/developer",
         PATH: "/usr/bin",
+        TMPDIR: "/var/folders/xy/T/",
         CUSTOM_SETTING: "keep-this",
         SSH_CONNECTION: "10.0.0.1 50000 10.0.0.2 22",
         SSH_CLIENT: "10.0.0.1 50000 22",
@@ -112,7 +113,6 @@ describe("Antigravity process environment", () => {
         AGY_CLI_DISABLE_AUTO_UPDATE: "true",
         BROWSER: profile.browserCommand,
         PYTHONUNBUFFERED: "1",
-        TMPDIR: profile.tempDirectory,
       },
     });
     expect("ELECTRON_RUN_AS_NODE" in (spawn.env ?? {})).toBe(false);
@@ -199,32 +199,6 @@ describe("Antigravity process environment", () => {
     }
   });
 
-  it("isolates TEMP and TMP to the profile directory on Windows", () => {
-    const windowsProfile: AntigravityProfile = {
-      platform: "win32",
-      geminiHome: "C:\\state\\providers\\antigravity\\profile",
-      acpDirectory: "C:\\state\\providers\\antigravity\\profile\\antigravity-acp",
-      tokenPath: "C:\\state\\providers\\antigravity\\profile\\antigravity-acp\\acp_token.json",
-      tempDirectory: "C:\\state\\providers\\antigravity\\profile\\antigravity-acp\\tmp",
-      browserCommand: "managed-browser-helper",
-    };
-    const input = {
-      installation: { executablePath: "C:\\release\\agy.exe" },
-      profile: windowsProfile,
-      cwd: "C:\\project",
-      baseEnv: { PATH: "C:\\Windows\\system32", TEMP: "C:\\Users\\user\\AppData\\Local\\Temp" },
-    };
-    const shared = buildAntigravityAcpSpawnInput(input);
-    expect(shared.env?.TEMP).toBe(windowsProfile.tempDirectory);
-    expect(shared.env?.TMP).toBe(windowsProfile.tempDirectory);
-    const perRun = buildAntigravityAcpSpawnInput({
-      ...input,
-      runtimeTempDirectory: `${windowsProfile.tempDirectory}\\run-1`,
-    });
-    expect(perRun.env?.TEMP).toBe(`${windowsProfile.tempDirectory}\\run-1`);
-    expect(perRun.env?.TMP).toBe(`${windowsProfile.tempDirectory}\\run-1`);
-  });
-
   it.effect("keeps accounts separate even when instance IDs differ only by case", () =>
     Effect.gen(function* () {
       const first = yield* resolveAntigravityInstanceDirectories(
@@ -254,7 +228,6 @@ describe("Antigravity process environment", () => {
       Effect.provide(Layer.mergeAll(NodeCrypto.layer, NodePath.layerPosix)),
     ),
   );
-
   it.effect(
     "keeps POSIX runtime temp dot-free and within 40 chars per run for SUN_LEN safety",
     () =>
@@ -738,49 +711,6 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       yield* prepareAntigravityProfile({ profileDirectory: profile.geminiHome });
       expect(yield* fs.readFileString(profile.tokenPath)).toBe("synthetic-token-fixture");
     }),
-  );
-
-  caTest(
-    "enforces 0o700 permissions on shared /tmp runtime temp parents and rejects symlinked targets",
-    () =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const temporaryDirectory = yield* fs.makeTempDirectoryScoped();
-        const sharedParent = yield* fs.makeTempDirectoryScoped({
-          directory: "/tmp",
-          prefix: "t3-ag-priv-",
-        });
-        yield* fs.chmod(sharedParent, 0o755);
-        const tempDirectory = path.join(sharedParent, "abcd1234");
-        const profile = yield* prepareAntigravityProfile({
-          profileDirectory: path.join(temporaryDirectory, "profile"),
-          tempDirectory,
-        });
-        expect(profile.tempDirectory).toBe(tempDirectory);
-        expect((yield* fs.stat(sharedParent)).mode & 0o777).toBe(0o700);
-        expect((yield* fs.stat(tempDirectory)).mode & 0o777).toBe(0o700);
-
-        const symlinkTarget = path.join(temporaryDirectory, "redirected");
-        yield* fs.makeDirectory(symlinkTarget, { recursive: true });
-        const symlinkParent = `${sharedParent}-link`;
-        yield* fs.symlink(symlinkTarget, symlinkParent);
-        yield* Effect.addFinalizer(() =>
-          fs.remove(symlinkParent, { force: true }).pipe(Effect.ignore),
-        );
-
-        const rejected = yield* prepareAntigravityProfile({
-          profileDirectory: path.join(temporaryDirectory, "profile-2"),
-          tempDirectory: path.join(symlinkParent, "abcd1234"),
-        }).pipe(Effect.result);
-        expect(Result.isFailure(rejected)).toBe(true);
-        if (Result.isFailure(rejected)) {
-          expect(rejected.failure).toMatchObject({
-            _tag: "AcpTransportError",
-            detail: "The Antigravity runtime temp directory is not private.",
-          });
-        }
-      }),
   );
 
   it.effect.skipIf(!symlinksSupported)(

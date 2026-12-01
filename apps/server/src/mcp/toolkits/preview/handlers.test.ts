@@ -6,6 +6,7 @@ import {
   EnvironmentId,
   PreviewTabId,
   ProjectId,
+  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   ProviderInstanceId,
   SERVER_BROWSER_AUTOMATION_CLIENT_ID,
   ThreadId,
@@ -15,6 +16,7 @@ import {
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import { flow } from "effect/Function";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
@@ -36,6 +38,28 @@ import { liveThreadShell, liveThreadsLayer } from "../../McpToolAccess.testkit.t
 import * as PreviewAutomationBroker from "../../PreviewAutomationBroker.ts";
 import { claimPreviewRecording, layerStandard } from "./handlers.ts";
 import { PreviewStandardToolkit } from "./tools.ts";
+
+const withPreviewScope = flow(
+  Effect.provideService(McpInvocationContext.McpInvocationContext, {
+    environmentId: EnvironmentId.make("environment-1"),
+    requestNamespace: "provider-session-1",
+    thread: {
+      threadId: ThreadId.make("thread-1"),
+      providerSessionId: "provider-session-1",
+      providerInstanceId: ProviderInstanceId.make("codex"),
+    },
+    client: undefined,
+    capabilities: new Set(["preview"] as const),
+    issuedAt: 1,
+  }),
+  Effect.provide(
+    Layer.mergeAll(
+      PreviewAutomationBroker.layer,
+      liveThreadsLayer,
+      Layer.mock(SecretRequests.SecretRequests)({}),
+    ).pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  ),
+);
 
 it.effect("preview_open navigates the opened tab to a dev server in one tool call", () =>
   Effect.gen(function* () {
@@ -91,27 +115,46 @@ it.effect("preview_open navigates the opened tab to a dev server in one tool cal
     ]);
     expect(requests[1]?.tabId).toBe(tabId);
     expect(requests[1]?.tabIdExplicit).toBe(true);
-  }).pipe(
-    Effect.provideService(McpInvocationContext.McpInvocationContext, {
-      environmentId: EnvironmentId.make("environment-1"),
-      requestNamespace: "provider-session-1",
-      thread: {
-        threadId: ThreadId.make("thread-1"),
-        providerSessionId: "provider-session-1",
-        providerInstanceId: ProviderInstanceId.make("codex"),
-      },
-      client: undefined,
-      capabilities: new Set(["preview"] as const),
-      issuedAt: 1,
-    }),
-    Effect.provide(
-      Layer.mergeAll(
-        PreviewAutomationBroker.layer,
-        liveThreadsLayer,
-        Layer.mock(SecretRequests.SecretRequests)({}),
-      ).pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-    ),
-  ),
+  }).pipe(withPreviewScope),
+);
+
+it.effect("preview_recording_start reports the recording size limit", () =>
+  Effect.gen(function* () {
+    const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
+    const scope = yield* McpInvocationContext.McpInvocationContext;
+    const connected = yield* Deferred.make<void>();
+    const status = {
+      tabId: PreviewTabId.make("recorded-tab"),
+      recording: true,
+      startedAt: "2026-11-30T08:17:34.422Z",
+    };
+    const events = yield* broker.connect({
+      clientId: "client-1",
+      environmentId: scope.environmentId,
+    });
+    yield* Stream.runForEach(events, (event) =>
+      event.type === "connected"
+        ? Deferred.succeed(connected, undefined)
+        : broker.respond({
+            clientId: "client-1",
+            connectionId: event.connectionId,
+            requestId: event.request.requestId,
+            ok: true,
+            result: status,
+          }),
+    ).pipe(Effect.forkScoped);
+    yield* Deferred.await(connected);
+    const toolkit = yield* PreviewStandardToolkit.pipe(
+      Effect.provide(McpToolAccess.HandlersLayer.layer(layerStandard)),
+    );
+    const results = yield* toolkit
+      .handle("preview_recording_start", {})
+      .pipe(Stream.unwrap, Stream.runCollect);
+    expect(results.at(-1)?.result).toEqual({
+      ...status,
+      maxSizeBytes: PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+    });
+  }).pipe(withPreviewScope),
 );
 
 describe("preview_act secretRef", () => {

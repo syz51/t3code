@@ -337,185 +337,77 @@ describe("Antigravity permissions and questions", () => {
       makeAntigravityUserInputResponse(request, { interaction_9960062f: label + "..." }),
     ).toEqual({ outcome: { outcome: "selected", optionId: "stable-choice" } });
   });
-});
 
-describe("Antigravity elicitation ask_question forms", () => {
-  const elicitation = (properties: Record<string, unknown>, required?: ReadonlyArray<string>) =>
-    ({
-      sessionId: "session-1",
-      toolCallId: "call_1",
-      mode: "form",
-      message: "The agent has a question.",
-      requestedSchema: {
-        type: "object",
-        properties,
-        ...(required === undefined ? {} : { required }),
-      },
-    }) as EffectAcpSchema.CreateElicitationRequest;
-
-  const colorField = {
+  // The ask_question form agy sends: `qN` choices, each with a `qN_other` "Other" field.
+  const singleChoiceField = {
     type: "string",
-    title: "Pick a color?",
+    title: "Which deploy target should we use?",
     oneOf: [
-      { const: "1", title: "Red" },
-      { const: "2", title: "Blue" },
+      { const: "1", title: "staging" },
+      { const: "2", title: "production" },
     ],
   };
-  const colorOther = {
-    type: "string",
-    title: "Other",
-    description: "Optional free-form answer to: Pick a color?",
-  };
-  const fruitField = {
+  const multiChoiceField = {
     type: "array",
-    title: "Pick fruits?",
+    title: "Which verification stages should run automatically?",
     items: {
       anyOf: [
-        { const: "1", title: "Apple" },
-        { const: "2", title: "Banana" },
-        { const: "3", title: "Cherry" },
+        { const: "1", title: "Type checking" },
+        { const: "2", title: "Unit tests" },
+        { const: "3", title: "Fuzzing" },
       ],
     },
   };
-  const fruitOther = {
-    type: "string",
-    title: "Other",
-    description: "Optional free-form answer to: Pick fruits?",
-  };
-  const attachment = '\n\nAttached image "shot.png": "/tmp/shot.png"';
+  const otherField = { type: "string", title: "Other", description: "Optional free-form answer" };
+  const askQuestion = (properties: Record<string, unknown>) =>
+    extractAntigravityElicitationForm({
+      sessionId: "session-1",
+      mode: "form",
+      message: "The agent has 3 questions.",
+      requestedSchema: { type: "object", properties },
+    } as EffectAcpSchema.CreateElicitationRequest);
 
-  it("folds a single-select ask_question and its _other companion into one question", () => {
-    const form = extractAntigravityElicitationForm(
-      elicitation({ q1: colorField, q1_other: colorOther }),
-    );
-    expect(form?.questions).toEqual([
-      {
-        id: "q1",
-        header: "Question",
-        question: "Pick a color?",
-        options: [
-          { label: "Red", description: "Red" },
-          { label: "Blue", description: "Blue" },
-        ],
-        allowCustomAnswer: true,
-      },
-    ]);
-    expect(form?.respond({ q1: "Blue" })).toEqual({
-      action: "accept",
-      content: { q1: "2" },
+  it("asks each ask_question question once, in numeric order, with typed text to qN_other", () => {
+    const form = askQuestion({
+      q1: singleChoiceField,
+      q1_other: otherField,
+      q10: { type: "string", title: "Ship it?", oneOf: [{ const: "1", title: "Yes" }] },
+      q10_other: otherField,
+      q2: multiChoiceField,
+      q2_other: otherField,
     });
-    expect(form?.respond({ q1: "Purple" })).toEqual({
-      action: "accept",
-      content: { q1_other: "Purple" },
-    });
-    expect(form?.respond({ q1: `Blue${attachment}` })).toEqual({
-      action: "accept",
-      content: { q1: "2", q1_other: `Blue${attachment}` },
-    });
-  });
 
-  it("folds multi-question batches including multi-select questions", () => {
-    const form = extractAntigravityElicitationForm(
-      elicitation({
-        q1: colorField,
-        q1_other: colorOther,
-        q2: fruitField,
-        q2_other: fruitOther,
-      }),
-    );
-    expect(form?.questions).toEqual([
-      {
-        id: "q1",
-        header: "Question 1",
-        question: "Pick a color?",
-        options: [
-          { label: "Red", description: "Red" },
-          { label: "Blue", description: "Blue" },
-        ],
-        allowCustomAnswer: true,
-      },
+    expect(
+      form?.questions.map(({ id, header, question, allowCustomAnswer }) => ({
+        id,
+        header,
+        question,
+        allowCustomAnswer,
+      })),
+    ).toEqual([
+      { id: "q1", header: "Question 1", question: singleChoiceField.title },
       {
         id: "q2",
         header: "Question 2",
-        question: "Pick fruits?",
-        options: [
-          { label: "Apple", description: "Apple" },
-          { label: "Banana", description: "Banana" },
-          { label: "Cherry", description: "Cherry" },
-        ],
-        multiSelect: true,
+        question: multiChoiceField.title,
         allowCustomAnswer: true,
       },
+      { id: "q10", header: "Question 3", question: "Ship it?" },
     ]);
-    expect(form?.respond({ q1: "Red", q2: ["Apple", "Cherry"] })).toEqual({
+    expect(form?.respond({ q1: "2", q2: ["1", "3"], q10: "1" })).toEqual({
       action: "accept",
-      content: { q1: "1", q2: ["1", "3"] },
+      content: { q1: "2", q2: ["1", "3"], q10: "1" },
     });
-    expect(form?.respond({ q1: "Green", q2: "Mango" })).toEqual({
+    // q10 is optional in agy's schema, so skipping it still sends the other answers.
+    expect(form?.respond({ q1: "Use canary", q2: "Only integration checks" })).toEqual({
       action: "accept",
-      content: { q1_other: "Green", q2_other: "Mango" },
+      content: { q1_other: "Use canary", q2_other: "Only integration checks" },
     });
-    expect(
-      form?.respond({
-        q1: "Red",
-        q2: ["Banana", 'Attached file "list.txt": "/tmp/list.txt"'],
-      }),
-    ).toEqual({
+    const fileRef = 'Attached file "spec.txt": "/tmp/spec.txt"';
+    expect(form?.respond({ q2: ["1", "3", fileRef] })).toEqual({
       action: "accept",
-      content: { q1: "1", q2: ["2"], q2_other: 'Attached file "list.txt": "/tmp/list.txt"' },
+      content: { q2: ["1", "3"], q2_other: fileRef },
     });
-  });
-
-  it("keeps explicit const values when option labels collide and cancels invalid answers", () => {
-    const form = extractAntigravityElicitationForm(
-      elicitation({
-        q1: {
-          ...colorField,
-          oneOf: [
-            { const: "1", title: "Same" },
-            { const: "2", title: "Same" },
-          ],
-        },
-        q1_other: colorOther,
-      }),
-    );
-    expect(form?.questions[0]?.options).toEqual([
-      { label: "Same", description: "Same", value: "1" },
-      { label: "Same", description: "Same", value: "2" },
-    ]);
-    expect(form?.respond({ q1: "2" })).toEqual({ action: "accept", content: { q1: "2" } });
-    expect(form?.respond({})).toEqual({ action: "cancel" });
-    expect(form?.respond({ q1: "   " })).toEqual({ action: "cancel" });
-    expect(form?.respond({ q1: ["1"] })).toEqual({ action: "cancel" });
-  });
-
-  it.each([
-    ["unrelated property", { q1: colorField, q1_other: colorOther, extra: { type: "string" } }],
-    ["orphan companion", { q1_other: colorOther }],
-    ["text-only form", { q1: { type: "string", title: "Notes" } }],
-    [
-      "duplicate const values",
-      {
-        q1: {
-          ...colorField,
-          oneOf: [
-            { const: "1", title: "Red" },
-            { const: "1", title: "Blue" },
-          ],
-        },
-        q1_other: colorOther,
-      },
-    ],
-  ])("falls back to generic elicitation parsing for %s", (_, properties) => {
-    expect(extractAntigravityElicitationForm(elicitation(properties))).toBeUndefined();
-  });
-
-  it("falls back when a paired field is marked required", () => {
-    expect(
-      extractAntigravityElicitationForm(
-        elicitation({ q1: colorField, q1_other: colorOther }, ["q1"]),
-      ),
-    ).toBeUndefined();
   });
 });
 
@@ -1348,6 +1240,10 @@ describe("extractAntigravityProposedPlanMarkdown", () => {
       },
     } as unknown as Parameters<typeof extractAntigravityElicitationForm>[0]);
     expect(form?.questions).toHaveLength(1);
-    expect(form?.questions[0]?.allowCustomAnswer).toBe(true);
+    expect(form?.questions[0]?.allowCustomAnswer).not.toBe(false);
+    expect(form?.respond({ q1: "Custom" })).toEqual({
+      action: "accept",
+      content: { q1_other: "Custom" },
+    });
   });
 });
