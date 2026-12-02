@@ -143,7 +143,7 @@
         "react": "catalog:",
         "react-dom": "catalog:",
         "react-native": "0.88.1",
-        "react-native-enriched-markdown": "file:deps/react-native-enriched-markdown-1.2.0-t3.19-9a8bc858.tgz",
+        "react-native-enriched-markdown": "file:deps/react-native-enriched-markdown-1.2.0-t3.20-f4d92161.tgz",
         "react-native-gesture-handler": "~3.5.0",
         "react-native-image-viewing": "^0.2.2",
         "react-native-keyboard-controller": "1.23.0",
@@ -184,7 +184,7 @@
       },
       "dependencies": {
         "@anthropic-ai/claude-agent-sdk": "^0.3.321",
-        "@cursor/sdk": "1.5.2",
+        "@cursor/sdk": "1.5.3",
         "@effect/platform-node": "catalog:",
         "@effect/platform-node-shared": "catalog:",
         "@ff-labs/fff-node": "0.11.0",
@@ -587,7 +587,7 @@
     "packages/provider-cursor": {
       "name": "@t3tools/provider-cursor",
       "dependencies": {
-        "@cursor/sdk": "1.5.2",
+        "@cursor/sdk": "1.5.3",
         "@t3tools/contracts": "workspace:*",
         "@t3tools/provider-core": "workspace:*",
         "@t3tools/shared": "workspace:*",
@@ -1022,15 +1022,17 @@
     "node-pty",
   ],
   "patchedDependencies": {
-    "alchemy@2.0.0-beta.85": "patches/alchemy@2.0.0-beta.85.patch",
+    "@cursor/sdk@1.5.3": "patches/@cursor__sdk@1.5.3.patch",
     "expo-video@58.0.14": "patches/expo-video@58.0.14.patch",
     "react-native-keyboard-controller@1.23.0": "patches/react-native-keyboard-controller@1.23.0.patch",
+    "alchemy@2.0.0-beta.85": "patches/alchemy@2.0.0-beta.85.patch",
     "@ff-labs/fff-node@0.11.0": "patches/@ff-labs__fff-node@0.11.0.patch",
     "electron-updater@6.8.9": "patches/electron-updater@6.8.9.patch",
     "node-pty@1.2.0-beta.15": "patches/node-pty@1.2.0-beta.15.patch",
     "react-native-webview@14.0.1": "patches/react-native-webview@14.0.1.patch",
     "@expo/ui@58.0.29": "patches/@expo__ui@58.0.29.patch",
     "react-native-pdf-jsi@6.1.0": "patches/react-native-pdf-jsi@6.1.0.patch",
+    "@opencode-ai/sdk@1.15.13": "patches/@opencode-ai__sdk@1.15.13.patch",
     "expo-sharing@58.0.23": "patches/expo-sharing@58.0.23.patch",
     "@effect/vitest@4.1.6": "patches/@effect__vitest@4.1.6.patch",
     "@zip.js/zip.js@2.25.0": "patches/@zip.js__zip.js@2.25.0.patch",
@@ -1038,11 +1040,10 @@
     "@pierre/diffs@1.7.0-beta.4": "patches/@pierre__diffs@1.7.0-beta.4.patch",
     "@react-native-menu/menu@2.0.0": "patches/@react-native-menu__menu@2.0.0.patch",
     "@legendapp/list@3.9.0": "patches/@legendapp__list@3.9.0.patch",
-    "@cursor/sdk@1.5.2": "patches/@cursor__sdk@1.5.2.patch",
     "@generaltranslation/format@0.1.9": "patches/@generaltranslation__format@0.1.9.patch",
+    "micromark-extension-gfm-table@2.1.1": "patches/micromark-extension-gfm-table@2.1.1.patch",
     "react-native-svg@15.16.1": "patches/react-native-svg@15.16.1.patch",
     "react-native-gesture-handler@3.5.0": "patches/react-native-gesture-handler@3.5.0.patch",
-    "micromark-extension-gfm-table@2.1.1": "patches/micromark-extension-gfm-table@2.1.1.patch",
     "gt-i18n@1.0.40": "patches/gt-i18n@1.0.40.patch",
     "mdast-util-to-hast@13.2.1": "patches/mdast-util-to-hast@13.2.1.patch",
     "@alchemy.run/test@2.0.0-beta.85": "patches/@alchemy.run__test@2.0.0-beta.85.patch",
@@ -1078,7 +1079,7 @@
     "@clerk/expo-native-components": "0.4.8",
     "@clerk/react": "catalog:",
     "@clerk/shared": "catalog:",
-    "@cursor/sdk": "1.5.2",
+    "@cursor/sdk": "1.5.3",
     "@effect/atom-react": "catalog:",
     "@effect/platform-bun": "catalog:",
     "@effect/platform-node": "catalog:",
@@ -1095,6 +1096,7 @@
     "@expo/dom-webview": "58.0.2",
     "@ff-labs/fff-node": "0.11.0",
     "@legendapp/list": "3.9.0",
+    "@opencode-ai/sdk": "1.15.13",
     "@opencode/protocol": {
       "effect": "catalog:",
     },
@@ -1244,6 +1246,7 @@
   "packageExtensions": {
     "@clerk/expo-native-components@0.4.8": { "dependencies": ["@expo/config-plugins"] },
     "@clerk/expo@4.17.6": { "dependencies": ["@expo/config-plugins"] },
+    "react-native-image-viewing@0.2.2": { "peerDependencies": ["expo-image"] },
   },
   "packages": {
     "2g": ["2g@1.0.1", "", { "peerDependencies": { "typescript": ">=5.8.0" }, "optionalPeers": ["typescript"], "bin": { "2g": "bin/cli.js" } }, "sha512-+uViadKOS/wwR4pFu5g8TPn3QHpKqoX19JHCnp8k/3cLpImdcXozwvZA6Q/5PeW3AcU8neL8faaMidBcv7o8CA=="],
@@ -1574,17 +1577,17 @@
 
     "@csstools/css-tokenizer": ["@csstools/css-tokenizer@4.0.1", "", {}, "sha512-bPlN9S9O1A0euCpEWE4qnvB5YDuyYVsUTrxSgmAM1Is0j4tICHoVyOVAXfWMP/kS9ZrjvyIXWV2PmomiAXXqOw=="],
 
-    "@cursor/sdk": ["@cursor/sdk@1.5.2", "", { "dependencies": { "@statsig/js-client": "3.31.0" }, "optionalDependencies": { "@cursor/sdk-darwin-arm64": "1.5.2", "@cursor/sdk-darwin-x64": "1.5.2", "@cursor/sdk-linux-arm64": "1.5.2", "@cursor/sdk-linux-x64": "1.5.2", "@cursor/sdk-win32-x64": "1.5.2" }, "peerDependencies": { "zod": "^3.25.0 || ^4.0.0" } }, "sha512-cJVKICD9Rj+WeBt/bZ7+6j4UnkRFHFOXDQHoQLgaF8PU1ybneJBYizSSU6dCvob9RwoXTFGEAfWjBSxXKdRDxQ=="],
+    "@cursor/sdk": ["@cursor/sdk@1.5.3", "", { "dependencies": { "@statsig/js-client": "3.31.0" }, "optionalDependencies": { "@cursor/sdk-darwin-arm64": "1.5.3", "@cursor/sdk-darwin-x64": "1.5.3", "@cursor/sdk-linux-arm64": "1.5.3", "@cursor/sdk-linux-x64": "1.5.3", "@cursor/sdk-win32-x64": "1.5.3" }, "peerDependencies": { "zod": "^3.25.0 || ^4.0.0" } }, "sha512-tZXwtxEzxMrt08v3nYeMKQ+siLz2pbqKFCdoIYjevQIkF8orkX/IvNsRhFzCY/z0YcSF3+4VXy0BIdzsT4d9yg=="],
 
-    "@cursor/sdk-darwin-arm64": ["@cursor/sdk-darwin-arm64@1.5.2", "", { "os": "darwin", "cpu": "arm64", "bin": { "rg": "./bin/rg" } }, "sha512-j5ffFDbpJeM0Ea4JFOU5TJFMlj6EpB1yXh/POMXvyh4z4VscPQao2rc/nbhHKZg9B0CcqKtW682FiK/gvjIklQ=="],
+    "@cursor/sdk-darwin-arm64": ["@cursor/sdk-darwin-arm64@1.5.3", "", { "os": "darwin", "cpu": "arm64", "bin": { "rg": "./bin/rg" } }, "sha512-FkqKoEUsBnsJuR7Z6kzG3l4aTCGEfoILtVbCmWB1fnFKD/Q/vuwaL0uSs2dgCB3xFeYcqKO/nry7+fTpzOLXjQ=="],
 
-    "@cursor/sdk-darwin-x64": ["@cursor/sdk-darwin-x64@1.5.2", "", { "os": "darwin", "cpu": "x64", "bin": { "rg": "./bin/rg" } }, "sha512-OWRw1ya6bjasiVhLNfbiCHpD6UUciJTUSvKZuuDAuZo8RpjiFqD9VhaA4TwjqdMVZIgwMTkXWQhn3ZxfZsVupQ=="],
+    "@cursor/sdk-darwin-x64": ["@cursor/sdk-darwin-x64@1.5.3", "", { "os": "darwin", "cpu": "x64", "bin": { "rg": "./bin/rg" } }, "sha512-yXMs9ZPAnKH08EFginMg1XQbNddDT5vb0TyYG23So7w0kTDno8oZPPxMDJSWm/wo7rlnqnLy4GnrMsZWmVaWAQ=="],
 
-    "@cursor/sdk-linux-arm64": ["@cursor/sdk-linux-arm64@1.5.2", "", { "os": "linux", "cpu": "arm64", "bin": { "rg": "./bin/rg" } }, "sha512-ggM4g82XAlxqBo6v8BMAn+WsSNlb4Fx5+iUAZ5fUPe2Nvv+NXMqL/eQtX8is/L8muYwYlILVf8BRxD01T9bN1g=="],
+    "@cursor/sdk-linux-arm64": ["@cursor/sdk-linux-arm64@1.5.3", "", { "os": "linux", "cpu": "arm64", "bin": { "rg": "./bin/rg" } }, "sha512-OF7Tye5P3slfvJmrItFlGBaaJiHPLaE8/k3Oy0oCeXWcwLUywQETbUoIHW8iU/cJ2Ul8jjJ1p/jmq2hEqHnf0g=="],
 
-    "@cursor/sdk-linux-x64": ["@cursor/sdk-linux-x64@1.5.2", "", { "os": "linux", "cpu": "x64", "bin": { "rg": "./bin/rg" } }, "sha512-XdOFdMUuKQptHiPbhxMJ0fApoAiByqvt/kaTxLZ0fllWVv6XBY3AH4mTq5doyn/PZlUmMqsvP0xeMusUmn5/5w=="],
+    "@cursor/sdk-linux-x64": ["@cursor/sdk-linux-x64@1.5.3", "", { "os": "linux", "cpu": "x64", "bin": { "rg": "./bin/rg" } }, "sha512-sr+VYqHyXXWwysOKQLJsTajkD0zNB5l/svdM7oqr3ityLVhs0NzrVFTuWjaTPquW+B5v6U6K2pT28tJk8wmOrw=="],
 
-    "@cursor/sdk-win32-x64": ["@cursor/sdk-win32-x64@1.5.2", "", { "os": "win32", "cpu": "x64", "bin": { "rg": "./bin/rg.exe" } }, "sha512-rA1i+VxKkiUn80jKJRqmEpTOURxcP6R9seksjPO2OSD1KYxuLTRf0k3of6anIeNKrrTNP1bVO8L1t5ku5szaDg=="],
+    "@cursor/sdk-win32-x64": ["@cursor/sdk-win32-x64@1.5.3", "", { "os": "win32", "cpu": "x64", "bin": { "rg": "./bin/rg.exe" } }, "sha512-9WqDzV6Z9HJrsfXnNOts6otgj4Sap9jIIkkafFOpUMW/YasTjSVnfPXXCawivvaqNxk1hiT22DMDk0hjxXAiYg=="],
 
     "@date-fns/tz": ["@date-fns/tz@1.5.0", "", {}, "sha512-lwYN/vDPeNRULcepoE/LO2Pgx+7/RV+S9ARfbc9lr2DtGkOD7pAiruHvbR1RX3Qyf6ja47EWJDMsNK5vK08DJg=="],
 
@@ -4590,11 +4593,11 @@
 
     "react-native": ["react-native@0.88.1", "", { "dependencies": { "@react-native/asset-utils": "0.88.1", "@react-native/codegen": "0.88.1", "@react-native/community-cli-plugin": "0.88.1", "@react-native/gradle-plugin": "0.88.1", "@react-native/normalize-colors": "0.88.1", "@react-native/virtualized-lists": "0.88.1", "anser": "1.4.10", "ansi-regex": "5.0.1", "base64-js": "1.5.1", "flow-enums-runtime": "0.0.6", "flow-parser": "0.327.0", "hermes-compiler": "260318099.0.5", "invariant": "2.2.4", "memoize-one": "5.2.1", "metro-runtime": "0.87.1", "metro-source-map": "0.87.1", "nullthrows": "1.1.1", "pretty-format": "29.7.0", "promise": "8.3.0", "react-devtools-core": "6.1.5", "react-refresh": "0.14.2", "regenerator-runtime": "0.13.11", "scheduler": "0.28.0", "semver": "7.8.5", "stacktrace-parser": "0.1.11", "tinyglobby": "0.2.17", "whatwg-fetch": "3.6.20", "ws": "7.5.11", "yargs": "17.7.2" }, "peerDependencies": { "@types/react": "^19.1.1", "react": "^19.3.0" }, "optionalPeers": ["@types/react"], "bin": { "react-native": "cli.js" } }, "sha512-wajWcLZ93GCN7k4Uwh4CS4L2Ah8ohcvkOXnvIYmh4Yvuqho5j3APZ9qozK+nQrHWSgauq4h8D3HN5DKK84SrHA=="],
 
-    "react-native-enriched-markdown": ["react-native-enriched-markdown@apps/mobile/deps/react-native-enriched-markdown-1.2.0-t3.19-9a8bc858.tgz", { "peerDependencies": { "katex": ">=0.16.0", "react": "*", "react-native": "*" }, "optionalPeers": ["katex"], "hasInstallScript": true }, "sha512-zQpupPWHiV459MkWOM8Ep9rSujlSQl42Zrp44eB4HNGonggWV7V6x8eG8wgXAEcplBylpwi3+gyYKloFlLFnRA=="],
+    "react-native-enriched-markdown": ["react-native-enriched-markdown@apps/mobile/deps/react-native-enriched-markdown-1.2.0-t3.20-f4d92161.tgz", { "peerDependencies": { "katex": ">=0.16.0", "react": "*", "react-native": "*" }, "optionalPeers": ["katex", "react-native"], "hasInstallScript": true }, "sha512-YWuh20qQlLOGyimc4w0tGQFvofaGdS/lVGurqt5HJasz1ghQOW1KXXZ3r/hYLPJpvnt3IPuOPI+UblmMn3nKLQ=="],
 
     "react-native-gesture-handler": ["react-native-gesture-handler@3.5.0", "", { "dependencies": { "@types/react-test-renderer": "19.1.0", "invariant": "2.2.4" }, "peerDependencies": { "react": "*", "react-native": "*" } }, "sha512-bm8yepwMBUhEOSeU7WQbNNrstD0Hbv6i+XsApARBJSlb+WlRvyaQsobi+tZ5Uyr5kDVgXzg6kPb+CWY9zvyfEw=="],
 
-    "react-native-image-viewing": ["react-native-image-viewing@0.2.2", "", { "peerDependencies": { "react": ">=16.11.0", "react-native": ">=0.61.3" } }, "sha512-osWieG+p/d2NPbAyonOMubttajtYEYiRGQaJA54slFxZ69j1V4/dCmcrVQry47ktVKy8/qpFwCpW1eT6MH5T2Q=="],
+    "react-native-image-viewing": ["react-native-image-viewing@0.2.2", "", { "peerDependencies": { "expo-image": "*", "react": ">=16.11.0", "react-native": ">=0.61.3" } }, "sha512-osWieG+p/d2NPbAyonOMubttajtYEYiRGQaJA54slFxZ69j1V4/dCmcrVQry47ktVKy8/qpFwCpW1eT6MH5T2Q=="],
 
     "react-native-is-edge-to-edge": ["react-native-is-edge-to-edge@1.3.1", "", { "peerDependencies": { "react": "*", "react-native": "*" } }, "sha512-NIXU/iT5+ORyCc7p0z2nnlkouYKX425vuU1OEm6bMMtWWR9yvb+Xg5AZmImTKoF9abxCPqrKC3rOZsKzUYgYZA=="],
 

@@ -160,7 +160,7 @@
     "@clerk/expo-native-components": "0.4.8",
     "@clerk/react": "catalog:",
     "@clerk/shared": "catalog:",
-    "@cursor/sdk": "1.5.2",
+    "@cursor/sdk": "1.5.3",
     "@effect/atom-react": "catalog:",
     "@effect/platform-bun": "catalog:",
     "@effect/platform-node": "catalog:",
@@ -173,6 +173,7 @@
     "@expo/dom-webview": "58.0.2",
     "@ff-labs/fff-node": "0.11.0",
     "@legendapp/list": "3.9.0",
+    "@opencode-ai/sdk": "1.15.13",
     "@opencode/protocol>effect": "catalog:",
     "@opencode/schema>effect": "catalog:",
     "@pierre/diffs": "1.7.0-beta.4",
@@ -248,6 +249,11 @@
       "dependencies": {
         "vite-plus": "1.8.0"
       }
+    },
+    "react-native-image-viewing@*": {
+      "peerDependencies": {
+        "expo-image": "*"
+      }
     }
   },
   "patchedDependencies": {
@@ -284,7 +290,7 @@
     "app-builder-lib@26.16.1": "patches/app-builder-lib@26.16.1.patch",
     "@effect/platform-node-shared@4.1.6": "patches/@effect__platform-node-shared@4.1.6.patch",
     "electron-updater@6.8.9": "patches/electron-updater@6.8.9.patch",
-    "@cursor/sdk@1.5.2": "patches/@cursor__sdk@1.5.2.patch",
+    "@cursor/sdk@1.5.3": "patches/@cursor__sdk@1.5.3.patch",
     "alchemy@2.0.0-beta.85": "patches/alchemy@2.0.0-beta.85.patch",
     "react-native-svg@15.16.1": "patches/react-native-svg@15.16.1.patch",
     "react-native-pdf-jsi@6.1.0": "patches/react-native-pdf-jsi@6.1.0.patch",
@@ -296,7 +302,8 @@
     "@zip.js/zip.js@2.25.0": "patches/@zip.js__zip.js@2.25.0.patch",
     "@generaltranslation/icu@0.1.2": "patches/@generaltranslation__icu@0.1.2.patch",
     "@react-native/normalize-colors@0.88.1": "patches/@react-native__normalize-colors@0.88.1.patch",
-    "knip@6.34.0": "patches/knip@6.34.0.patch"
+    "knip@6.34.0": "patches/knip@6.34.0.patch",
+    "@opencode-ai/sdk@1.15.13": "patches/@opencode-ai__sdk@1.15.13.patch"
   },
   "trustedDependencies": [
     "esbuild",
