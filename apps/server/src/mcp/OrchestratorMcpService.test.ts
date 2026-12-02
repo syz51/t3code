@@ -5598,6 +5598,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           Layer.provide(
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({
               isNonGitProject: () => Effect.succeed(nonGitProject),
+              childWorktreeRepositories: () => Effect.succeed(undefined),
               checkWorktreeBase: (input) =>
                 Effect.sync(() => checked.push(input)).pipe(
                   Effect.andThen(
