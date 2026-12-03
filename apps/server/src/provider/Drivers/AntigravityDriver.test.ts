@@ -151,7 +151,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
       readonly agentVersion?: string;
       /** Token JSON written to `$GEMINI_HOME/antigravity-acp/antigravity-oauth-token` on launch. */
       readonly writeCliTokenOnLaunch?: string;
-      /** JSON printed to stdout when invoked with `-p /usage ...`. */
+      /** JSON printed to stdout when invoked with `usage --json`. */
       readonly usageJson?: string;
     } = {},
   ) {
@@ -164,7 +164,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
       executablePath,
       [
         "#!/bin/sh",
-        'if [ "$1" = "-p" ] && [ "$2" = "/usage" ]; then',
+        'if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then',
         ...(options.usageJson === undefined
           ? ["  exit 1"]
           : [`  printf '%s\\n' ${shellQuote(options.usageJson)}`, "  exit 0"]),
@@ -351,7 +351,9 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     for (const launch of launches) {
       yield* launch.handle.exitCode.pipe(Effect.ignore);
       expect(yield* launch.handle.isRunning).toBe(false);
-      if (launch.cwd) expect(yield* fs.exists(launch.cwd)).toBe(false);
+      if (launch.cwd && launch.args[0] === "acp") {
+        expect(yield* fs.exists(launch.cwd)).toBe(false);
+      }
     }
   });
   return {
@@ -427,7 +429,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         version: "1.5.20",
         slashCommands: [{ name: "compact" }],
       });
-      // Fork's snapshot.refresh probes CLI usage limits (`agy -p /usage`), not the ACP server.
+      // snapshot.refresh may probe `agy usage --json`, not the ACP server.
       expect(h.launches.filter((launch) => launch.agent && launch.args[0] === "acp")).toEqual([]);
 
       const otherSignIn = yield* makeHarness({
@@ -480,11 +482,13 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         h.controls.selected = h.second;
         yield* h.refresh();
 
-        expect(h.acquisitions).toEqual([
-          { binaryPath: "", path: h.instancePath },
-          { binaryPath: "", path: h.instancePath },
-        ]);
-        const agentLaunches = h.launches.filter((launch) => launch.agent);
+        expect(h.acquisitions.length).toBeGreaterThanOrEqual(2);
+        for (const acquisition of h.acquisitions) {
+          expect(acquisition).toEqual({ binaryPath: "", path: h.instancePath });
+        }
+        const agentLaunches = h.launches.filter(
+          (launch) => launch.agent && launch.args[0] === "acp",
+        );
         expect(agentLaunches.map((launch) => launch.command)).toEqual([
           h.first.executablePath,
           h.second.executablePath,
@@ -503,7 +507,13 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
           expect(launch.extendEnv).toBe(false);
         }
         for (const launch of h.launches) expect(launch.credentialKeys).toEqual([]);
-        expect(h.releases).toEqual([h.first.version, h.second.version]);
+        expect(h.releases).toContain(h.first.version);
+        expect(h.releases).toContain(h.second.version);
+        expect(
+          h.releases.every(
+            (version) => version === h.first.version || version === h.second.version,
+          ),
+        ).toBe(true);
         const requests = yield* h.readRequests;
         expect(requests.map((request) => request.method)).toEqual([
           "initialize",
@@ -591,7 +601,9 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
             modelSelection,
             runtimePolicy: cliPolicy,
           });
-          expect(h.launches.at(-1)?.args).toEqual([
+          expect(
+            h.launches.filter((launch) => launch.agent && launch.args[0] === "acp").at(-1)?.args,
+          ).toEqual([
             "acp",
             "--gemini-dir",
             h.profileDirectory,
@@ -664,7 +676,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         // Gemini Enterprise can strip the native MCP servers, and the documented `acp-mcp-call`
         // fallback reads these from the shell.
         const agentLaunches = h.launches.filter(
-          (launch) => launch.command === h.first.executablePath,
+          (launch) => launch.command === h.first.executablePath && launch.args[0] === "acp",
         );
         expect(agentLaunches).toHaveLength(2);
         expect(agentLaunches[1]?.environment).toMatchObject({
@@ -721,7 +733,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
               yield* session.ensureThread({ threadId, modelSelection, runtimePolicy });
             }),
           ).pipe(Effect.flip);
-          const target = agentVersion === "1.4.5" ? ">=1.5.12 <2" : "1.5.1 or newer";
+          const target = agentVersion === "1.4.5" ? ">=1.5.22 <2" : "1.5.1 or newer";
           const message = `Antigravity ${agentVersion} ${expected}. Update the Antigravity executable at ${old.executablePath} to ${target}, then retry.`;
           expect(knownProviderFailureMessage(error)).toBe(message);
           expect((yield* h.refresh().pipe(Effect.flip)).detail).toBe(message);
@@ -747,9 +759,16 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         expect(snapshot.models).toEqual([]);
         expect(snapshot.slashCommands).toEqual([]);
         expect(snapshot.supportsTextGeneration).toBe(false);
-        expect(h.acquisitions).toHaveLength(2);
-        expect(h.releases).toEqual([h.first.version, h.signedOut.version]);
+        const acpLaunches = h.launches.filter((launch) => launch.agent && launch.args[0] === "acp");
+        expect(acpLaunches.map((launch) => launch.command)).toEqual([
+          h.first.executablePath,
+          h.signedOut.executablePath,
+        ]);
         yield* h.assertClosed;
+        expect(h.acquisitions.length).toBeGreaterThanOrEqual(2);
+        expect(h.releases.length).toBe(h.acquisitions.length);
+        expect(h.releases).toContain(h.first.version);
+        expect(h.releases).toContain(h.signedOut.version);
       }),
   );
 
@@ -904,9 +923,12 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
       const after = yield* h.instance.snapshot.getSnapshot;
       expect(after.models).toEqual(before.models);
       expect(after.auth).toEqual(before.auth);
-      expect(h.acquisitions).toHaveLength(2);
-      expect(h.releases).toEqual([h.first.version]);
+      const acpLaunches = h.launches.filter((launch) => launch.agent && launch.args[0] === "acp");
+      expect(acpLaunches.map((launch) => launch.command)).toEqual([h.first.executablePath]);
       yield* h.assertClosed;
+      expect(h.acquisitions.length).toBeGreaterThanOrEqual(2);
+      expect(h.releases.length).toBeGreaterThanOrEqual(1);
+      expect(h.releases.every((version) => version === h.first.version)).toBe(true);
     }),
   );
 
@@ -1278,7 +1300,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
   );
 
   it.effect.skipIf(windowsHost)(
-    "reads usage limits via native-keyring `agy -p /usage --output-format json` without SSH spoofing or token files",
+    "reads usage limits via native-keyring `agy usage --json` without SSH spoofing or token files",
     () =>
       Effect.gen(function* () {
         const h = yield* makeHarness({
@@ -1328,23 +1350,32 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
             },
           },
         });
-        h.controls.selected = yield* h.makeExecutable("runtime usage", {
+        h.controls.selected = yield* h.makeExecutable("1.5.22", {
           usageJson,
         });
 
-        const refreshed = yield* h.instance.snapshot.refresh;
+        const limitsPublished = yield* h.instance.snapshot.streamChanges.pipe(
+          Stream.filter((snapshot) => (snapshot.usageLimits?.windows.length ?? 0) > 0),
+          Stream.runHead,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        yield* h.refresh();
+        const published = yield* Fiber.join(limitsPublished);
+        expect(published._tag).toBe("Some");
+        if (published._tag !== "Some") return;
+        const refreshed = published.value;
         expect(refreshed.usageLimits?.windows).toEqual([
           {
             id: "3p-5h",
             kind: "session",
-            label: "Claude & GPT (shared) · 5-hour",
+            label: "Claude and GPT models · 5-hour",
             usedPercent: 0,
             windowDurationMins: 300,
           },
           {
             id: "gemini-5h",
             kind: "session",
-            label: "Gemini · 5-hour",
+            label: "Gemini Models · 5-hour",
             usedPercent: 35,
             resetsAt: "2026-11-26T18:00:00.000Z",
             windowDurationMins: 300,
@@ -1352,25 +1383,18 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
           {
             id: "gemini-weekly",
             kind: "weekly",
-            label: "Gemini · Weekly",
-            usedPercent: 10,
+            label: "Gemini Models · Weekly",
+            usedPercent: expect.closeTo(10, 2),
             resetsAt: "2026-12-01T00:00:00.000Z",
             windowDurationMins: 10080,
           },
         ]);
 
         const usageLaunch = h.launches.find(
-          (launch) => launch.args[0] === "-p" && launch.args[1] === "/usage",
+          (launch) => launch.args[0] === "usage" && launch.args[1] === "--json",
         );
         expect(usageLaunch).toBeDefined();
-        expect(usageLaunch?.args).toEqual([
-          "-p",
-          "/usage",
-          "--output-format",
-          "json",
-          "--print-timeout",
-          "15s",
-        ]);
+        expect(usageLaunch?.args).toEqual(["usage", "--json"]);
         expect(usageLaunch?.profileDirectory).toBeUndefined();
         expect(usageLaunch?.forceFileStorage).toBeUndefined();
         expect(usageLaunch?.credentialKeys).toEqual([]);

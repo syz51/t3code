@@ -347,6 +347,75 @@ function antigravityEnvironment(
   };
 }
 
+/** Bundled Python may look for certificates at paths absent on this Linux distribution. */
+export const resolveAntigravityCaBundle = Effect.fn("resolveAntigravityCaBundle")(function* (
+  platform: NodeJS.Platform,
+  baseEnv: NodeJS.ProcessEnv,
+) {
+  if (platform !== "linux") return undefined;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  // Relative paths would resolve differently when the agent runs in the project directory.
+  for (const candidate of [
+    baseEnv.NIX_SSL_CERT_FILE,
+    "/etc/ssl/certs/ca-bundle.crt",
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/cert.pem",
+  ]) {
+    if (
+      candidate &&
+      path.isAbsolute(candidate) &&
+      (yield* fs.exists(candidate).pipe(Effect.orElseSucceed(() => false)))
+    ) {
+      return candidate;
+    }
+  }
+  return undefined;
+});
+
+/** Prepares the environment for `agy usage --json` using the CLI's native OS keyring auth. */
+export function antigravityUsageEnvironment(
+  baseEnv: NodeJS.ProcessEnv,
+  caBundlePath: string | undefined,
+  platform: NodeJS.Platform,
+  runtimeTempDirectory?: string,
+) {
+  const environment: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    const upper = key.toUpperCase();
+    if (
+      removedEnvironmentKeys.has(upper) ||
+      upper === "DISPLAY" ||
+      upper === "WAYLAND_DISPLAY" ||
+      upper === "CLAUDECODE" ||
+      upper === "AGENT_BOARD_HOOKS" ||
+      (runtimeTempDirectory !== undefined &&
+        (upper === "TMPDIR" || upper === "TEMP" || upper === "TMP"))
+    ) {
+      continue;
+    }
+    if (platform === "darwin" && darwinSshEnvironmentKeys.has(upper)) continue;
+    environment[key] = value;
+  }
+  return {
+    ...environment,
+    ...(caBundlePath !== undefined &&
+    baseEnv.SSL_CERT_FILE === undefined &&
+    baseEnv.SSL_CERT_DIR === undefined
+      ? { SSL_CERT_FILE: caBundlePath }
+      : {}),
+    AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+    AGENT_BOARD_HOOKS: "off",
+    BROWSER: "",
+    ...(runtimeTempDirectory !== undefined
+      ? platform === "win32"
+        ? { TEMP: runtimeTempDirectory, TMP: runtimeTempDirectory }
+        : { TMPDIR: runtimeTempDirectory }
+      : {}),
+  };
+}
+
 class AntigravitySkillLinkError extends Schema.TaggedError<AntigravitySkillLinkError>()(
   "AntigravitySkillLinkError",
   { link: Schema.String, cause: Schema.Defect() },
@@ -493,81 +562,6 @@ const copyAntigravityUserConfigFiles = Effect.fn("copyAntigravityUserConfigFiles
   },
 );
 
-const resolveLinuxCaBundlePath = Effect.fn("resolveLinuxCaBundlePath")(function* (
-  platform: NodeJS.Platform,
-  baseEnv: NodeJS.ProcessEnv,
-) {
-  if (platform !== "linux") return undefined;
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  // Bundled Python may look for certificates at paths absent on this distribution.
-  // Relative paths would resolve differently when the agent runs in the project directory.
-  for (const candidate of [
-    baseEnv.NIX_SSL_CERT_FILE,
-    "/etc/ssl/certs/ca-bundle.crt",
-    "/etc/ssl/certs/ca-certificates.crt",
-    "/etc/pki/tls/certs/ca-bundle.crt",
-    "/etc/ssl/cert.pem",
-  ]) {
-    if (
-      candidate &&
-      path.isAbsolute(candidate) &&
-      (yield* fs.exists(candidate).pipe(Effect.orElseSucceed(() => false)))
-    ) {
-      return candidate;
-    }
-  }
-  return undefined;
-});
-
-/**
- * Prepares the environment for non-interactive `agy -p /usage` calls using the CLI's native
- * authentication (OS keyring on desktop, real SSH env on headless Linux) with T3-owned temp dir
- * and Linux CA bundle resolution.
- */
-export const prepareAntigravityCliUsageEnv = Effect.fn("prepareAntigravityCliUsageEnv")(
-  function* (input: {
-    readonly baseEnv: NodeJS.ProcessEnv;
-    readonly runtimeTempDirectory: string;
-    readonly platform?: NodeJS.Platform;
-  }) {
-    const platform = input.platform ?? (yield* HostProcess.Platform);
-    const caBundlePath = yield* resolveLinuxCaBundlePath(platform, input.baseEnv);
-    const environment: NodeJS.ProcessEnv = {};
-    for (const [key, value] of Object.entries(input.baseEnv)) {
-      const upper = key.toUpperCase();
-      if (
-        removedEnvironmentKeys.has(upper) ||
-        upper === "DISPLAY" ||
-        upper === "WAYLAND_DISPLAY" ||
-        upper === "CLAUDECODE" ||
-        upper === "AGENT_BOARD_HOOKS" ||
-        upper === "TMPDIR" ||
-        upper === "TEMP" ||
-        upper === "TMP"
-      ) {
-        continue;
-      }
-      if (platform === "darwin" && darwinSshEnvironmentKeys.has(upper)) continue;
-      environment[key] = value;
-    }
-    return {
-      ...environment,
-      ...(caBundlePath !== undefined &&
-      input.baseEnv.SSL_CERT_FILE === undefined &&
-      input.baseEnv.SSL_CERT_DIR === undefined
-        ? { SSL_CERT_FILE: caBundlePath }
-        : {}),
-      AGY_CLI_DISABLE_AUTO_UPDATE: "true",
-      AGENT_BOARD_HOOKS: "off",
-      BROWSER: "",
-      ...(platform === "win32"
-        ? { TEMP: input.runtimeTempDirectory, TMP: input.runtimeTempDirectory }
-        : { TMPDIR: input.runtimeTempDirectory }),
-    };
-  },
-);
-
 export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(function* (input: {
   readonly profileDirectory: string;
   readonly baseEnv?: NodeJS.ProcessEnv;
@@ -649,7 +643,7 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
     );
   }
 
-  const caBundlePath = yield* resolveLinuxCaBundlePath(platform, baseEnv);
+  const caBundlePath = yield* resolveAntigravityCaBundle(platform, baseEnv);
   const profile: AntigravityProfile = {
     platform,
     geminiHome,

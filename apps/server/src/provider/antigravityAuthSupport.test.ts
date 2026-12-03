@@ -882,12 +882,14 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
     const spawner = ChildProcessSpawner.make(() =>
       Effect.sync(() => {
         spawns.count += 1;
+        const exitCode = Deferred.succeed(started, undefined).pipe(
+          Effect.andThen(exitDelay),
+          Effect.as(ChildProcessSpawner.ExitCode(0)),
+        );
         return ChildProcessSpawner.makeHandle({
           pid: ChildProcessSpawner.ProcessId(1),
-          exitCode: Deferred.succeed(started, undefined).pipe(
-            Effect.andThen(exitDelay),
-            Effect.as(ChildProcessSpawner.ExitCode(0)),
-          ),
+          exitCode,
+          exitStatus: Effect.map(exitCode, (code) => ({ _tag: "Exited", code })),
           isRunning: Effect.succeed(false),
           kill: () => Effect.void,
           unref: Effect.succeed(Effect.void),
@@ -1191,10 +1193,7 @@ it.layer(NodeServices.layer)("Antigravity native keyring auth guard", (it) => {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const providerRoot = yield* path.fromFileUrl(new URL(".", import.meta.url));
-        const allowedStripFiles = new Set([
-          "antigravityAuthSupport.ts",
-          "antigravityCliUsageLimits.ts",
-        ]);
+        const allowedStripFiles = new Set(["antigravityAuthSupport.ts"]);
         const stripVarPattern = /\b(?:AGY_ACP_FORCE_FILE_STORAGE|SSH_CONNECTION)\b/;
         const allowedStripLinePattern =
           /^\s*(?:\/\/|\/\*)|^\s*["'](?:AGY_ACP_FORCE_FILE_STORAGE|SSH_CONNECTION)["'],?\s*(?:\/\/.*)?$|\bnew\s+Set\s*\(\s*\[\s*(?:["'][A-Z0-9_]+["'](?:\s*,\s*["'][A-Z0-9_]+["'])*,?\s*)?\]\s*\)/;
@@ -1242,7 +1241,7 @@ it.layer(NodeServices.layer)("Antigravity native keyring auth guard", (it) => {
         }
 
         expect(scannedFiles).toContain("antigravityAuthSupport.ts");
-        expect(scannedFiles).toContain("antigravityCliUsageLimits.ts");
+        expect(scannedFiles).toContain("antigravityUsageLimits.ts");
         expect(scannedFiles).toContain("Drivers/AntigravityDriver.ts");
         expect(violations).toEqual([]);
       }),
