@@ -385,6 +385,7 @@ describe("readAntigravityUsage", () => {
             "gemini-default",
             "gemini-pro-orchestrator-neon",
             "gemini-4-hydrogen-orchestrator",
+            "gemini-pro-orchestrator-argon",
             "gemini-pro-orchestrator-g1-pro",
             "gemini-pro-orchestrator-argon",
             "gemini-4-neon-xhigh",
@@ -408,12 +409,17 @@ describe("readAntigravityUsage", () => {
             20,
             new Uint8Array(protoBytes(9, [...protoNumber(1, 1537), ...protoNumber(2, 30)])),
           ]);
+          // Orchestrator (Argon), model ID 1681, with no name in the metadata.
+          yield* db.run("INSERT INTO steps VALUES (?, ?)", [
+            21,
+            new Uint8Array(protoBytes(9, [...protoNumber(1, 1681), ...protoNumber(2, 31)])),
+          ]);
           // Gemini 4 Neon effort slots (MODEL_PLACEHOLDER_M532..M536) and Hydrogen slots with no name in metadata.
           for (const [offset, id] of [1532, 1534, 1525, 1527].entries()) {
             yield* db.run("INSERT INTO steps VALUES (?, ?)", [
-              21 + offset,
+              22 + offset,
               new Uint8Array(
-                protoBytes(9, [...protoNumber(1, id), ...protoNumber(2, 31 + offset)]),
+                protoBytes(9, [...protoNumber(1, id), ...protoNumber(2, 32 + offset)]),
               ),
             ]);
           }
@@ -431,6 +437,7 @@ describe("readAntigravityUsage", () => {
           ["gemini-default", undefined],
           ["gemini-pro-orchestrator-neon", "gemini-4-neon"],
           ["gemini-4-hydrogen-orchestrator", "gemini-4-hydrogen"],
+          ["gemini-pro-orchestrator-argon", "gemini-4-argon"],
           ["gemini-pro-orchestrator-g1-pro", "gemini-4-argon"],
           ["gemini-pro-orchestrator-argon", "gemini-4-argon"],
           ["gemini-4-neon-xhigh", "gemini-4-neon"],
@@ -440,6 +447,7 @@ describe("readAntigravityUsage", () => {
           ["gemini-4-argon-r", "gemini-4-argon"],
           ["gemini-4-argon-trial", "gemini-4-argon"],
           ["gemini-pro-orchestrator-neon", "gemini-4-neon"],
+          ["gemini-pro-orchestrator-argon", "gemini-4-argon"],
           ["gemini-4-neon", undefined],
           ["gemini-4-neon", undefined],
           ["gemini-4-hydrogen", undefined],

@@ -50,7 +50,6 @@ import {
   antigravityAuthUsesBrowser,
   buildAntigravityAcpSpawnInput,
   isAntigravitySignInRequiredError,
-  prepareAntigravityCliUsageEnv,
   prepareAntigravityProfile,
   resolveAntigravityInstanceDirectories,
   type AntigravityAuthConfig,
@@ -82,11 +81,7 @@ import {
   AntigravityProbeIncompatibility,
   makeAntigravityProvider,
 } from "../AntigravityProvider.ts";
-import {
-  attachAntigravityCliUsageLimits,
-  getSharedAntigravityCliUsageCache,
-  makeAntigravityCliUsageProbe,
-} from "../antigravityCliUsageLimits.ts";
+import { makeAntigravityUsageProbe } from "../antigravityUsageLimits.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import {
@@ -683,7 +678,11 @@ export const AntigravityDriver: ProviderDriver<
     const authFlow: AntigravityAuth = yield* makeAntigravityAuth({
       instanceId,
       makeRuntime: makeDisposableRuntime,
-      onAuthenticated: publishCatalog,
+      // A new sign-in may be another account; drop any in-flight quota read first.
+      onAuthenticated: (started, runtime) =>
+        Effect.suspend(() => provider.onSignedIn).pipe(
+          Effect.andThen(publishCatalog(started, runtime)),
+        ),
       onSignedOut: Effect.suspend(() => provider.onSignedOut),
       usesBrowser: antigravityAuthUsesBrowser(auth.authMethod),
       codeLogin,
@@ -795,7 +794,18 @@ export const AntigravityDriver: ProviderDriver<
         );
     });
 
-    const baseProvider = yield* makeAntigravityProvider(settings, {
+    const usage = yield* makeAntigravityUsageProbe({
+      profileDirectory,
+      runtimeTempDirectory: directories.runtimeTemp,
+      authMethod: auth.authMethod,
+      environment: processEnvironment,
+      executable: installation.acquire(settings.binaryPath, processEnvironment),
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    );
+    const provider = yield* makeAntigravityProvider(settings, {
       environment: processEnvironment,
       stampIdentity: classifyModels,
       resolveMaintenance,
@@ -824,6 +834,8 @@ export const AntigravityDriver: ProviderDriver<
         ),
       ),
       probe,
+      probeUsage: usage.probe,
+      clearUsage: usage.clear,
       auth: { type: auth.authMethod, label: antigravityAuthLabel(auth.authMethod) },
       ...(rememberedRuntimeModes ? { rememberedRuntimeModes } : {}),
       rememberRuntimeModes: (modes) =>
@@ -848,97 +860,6 @@ export const AntigravityDriver: ProviderDriver<
           }),
       ),
     );
-    const hostPlatform = yield* HostProcess.Platform;
-    const cliUsage = yield* makeAntigravityCliUsageProbe({
-      profileDirectory,
-      authMethod: auth.authMethod,
-      readAccountEmail: baseProvider.snapshot.getSnapshot.pipe(
-        Effect.map((snapshot) => snapshot.auth.email),
-      ),
-      cache: getSharedAntigravityCliUsageCache(installation),
-      platform: hostPlatform,
-      prepareSpawn: Effect.fn("AntigravityDriver.prepareUsageSpawn")(function* () {
-        if (authConfigIssue !== null) {
-          return yield* new ProviderSetupError({
-            instanceId,
-            operation: "configure",
-            detail: authConfigIssue,
-          });
-        }
-        const executable = yield* installation
-          .acquire(settings.binaryPath, processEnvironment)
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProviderSetupError({
-                  instanceId,
-                  operation: "resolve",
-                  detail: cause.detail,
-                  cause,
-                }),
-            ),
-          );
-        yield* fileSystem
-          .makeDirectory(directories.runtimeTemp, { recursive: true, mode: 0o700 })
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProviderSetupError({
-                  instanceId,
-                  operation: "start",
-                  detail: "Could not create an Antigravity runtime temp directory.",
-                  cause,
-                }),
-            ),
-          );
-        const runtimeTempDirectory = yield* Effect.acquireRelease(
-          fileSystem.makeTempDirectory({ directory: directories.runtimeTemp, prefix: "run-" }).pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProviderSetupError({
-                  instanceId,
-                  operation: "start",
-                  detail: "Could not create an Antigravity runtime temp directory.",
-                  cause,
-                }),
-            ),
-          ),
-          (directory) =>
-            fileSystem
-              .remove(directory, { recursive: true, force: true })
-              .pipe(
-                Effect.catch(() =>
-                  Effect.logWarning("Could not remove an Antigravity runtime temp directory."),
-                ),
-              ),
-        );
-        const env = yield* prepareAntigravityCliUsageEnv({
-          baseEnv: processEnvironment,
-          runtimeTempDirectory,
-          platform: hostPlatform,
-        }).pipe(
-          Effect.provideService(FileSystem.FileSystem, fileSystem),
-          Effect.provideService(Path.Path, path),
-        );
-        return {
-          command: executable.executablePath,
-          env,
-        };
-      }),
-    }).pipe(
-      Effect.provideService(FileSystem.FileSystem, fileSystem),
-      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      Effect.provideService(Digest.Digest, digest),
-    );
-    const provider = yield* attachAntigravityCliUsageLimits({
-      provider: baseProvider,
-      usage: cliUsage,
-      enabled,
-      shouldRunBackgroundWork: Effect.all([
-        host.shouldRunBackgroundWork({ type: "provider-status" }),
-        host.shouldRunBackgroundWork({ type: "provider-status", instanceId }),
-      ]).pipe(Effect.map(([generic, specific]) => generic || specific)),
-    });
     const defaultModel = currentCatalog.pipe(Effect.map((catalog) => catalog?.defaultChatModel));
     const orchestrationAdapter = yield* makeAntigravityAdapterV2({
       instanceId,

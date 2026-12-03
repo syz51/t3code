@@ -140,8 +140,8 @@ top. When that needs a design choice, the sync [fails](#when-the-sync-fails).
 For [Antigravity native keyring auth](#antigravity-native-keyring-auth--cli-usage-limits), after
 each merge,
 `git grep -n 'antigravity-oauth-token\|AGY_ACP_FORCE_FILE_STORAGE\|SSH_CONNECTION' -- apps/server/src/provider ':!*test*'`
-must match only the stripping sets and comment in `antigravityAuthSupport.ts` and
-`antigravityCliUsageLimits.ts` (also enforced in CI by `antigravityAuthSupport.test.ts`).
+must match only the stripping sets and comment in `antigravityAuthSupport.ts` (also enforced in CI
+by `antigravityAuthSupport.test.ts`).
 
 ### When the sync fails
 
@@ -194,17 +194,14 @@ profiles (`text-profile-*`) skip user hooks/MCP/rules links without copying cred
 invariant is checked in CI by `antigravityAuthSupport.test.ts` and as a post-merge grep check under
 [Other conflicts](#other-conflicts).
 
-Upstream removed direct HTTP calls to Google's internal Antigravity quota APIs (`#43026`). The
-fork keeps **Usage → Limits** working for Antigravity via the official first-party CLI's
-`-p /usage --output-format json --print-timeout 15s` command in the fork-only module
-[antigravityCliUsageLimits.ts](../../apps/server/src/provider/antigravityCliUsageLimits.ts),
-attached in [AntigravityDriver.ts](../../apps/server/src/provider/Drivers/AntigravityDriver.ts)
-without modifying `AntigravityProvider.ts`. It runs with the user's real `HOME` and native OS
-keyring (stripping `SSH_*`, `GEMINI_HOME`, `AGY_ACP_FORCE_FILE_STORAGE`, `DISPLAY`/`WAYLAND_DISPLAY`,
-and ambient API-key variables, with `AGENT_BOARD_HOOKS=off`) under a 5-minute shared cache (never on
-the 1-minute health check) and automatically yields if upstream later re-adds native `usageLimits`
-to `AntigravityProvider`. If upstream does, remove the wrapper call in `AntigravityDriver.ts` and
-delete `antigravityCliUsageLimits.ts` and its test.
+Upstream restored native **Usage → Limits** via `agy usage --json` in
+[antigravityUsageLimits.ts](../../apps/server/src/provider/antigravityUsageLimits.ts) (`#47750`).
+The fork adapts `antigravityUsageLimits.ts` and `antigravityUsageEnvironment` in
+[antigravityAuthSupport.ts](../../apps/server/src/provider/antigravityAuthSupport.ts) to run with
+the user's real `HOME`, native OS keyring, and short dot-free `runtimeTempDirectory` (stripping
+`SSH_*` on macOS, `GEMINI_HOME`, `AGY_ACP_FORCE_FILE_STORAGE`, `DISPLAY`/`WAYLAND_DISPLAY`, and
+ambient API-key variables, with `AGENT_BOARD_HOOKS=off`) instead of copying plaintext
+`antigravity-oauth-token` files.
 
 ## State retention
 
