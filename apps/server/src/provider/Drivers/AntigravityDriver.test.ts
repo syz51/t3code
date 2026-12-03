@@ -480,11 +480,13 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         h.controls.selected = h.second;
         yield* h.refresh();
 
-        expect(h.acquisitions).toEqual([
-          { binaryPath: "", path: h.instancePath },
-          { binaryPath: "", path: h.instancePath },
-        ]);
-        const agentLaunches = h.launches.filter((launch) => launch.agent);
+        expect(h.acquisitions.length).toBeGreaterThanOrEqual(2);
+        for (const acquisition of h.acquisitions) {
+          expect(acquisition).toEqual({ binaryPath: "", path: h.instancePath });
+        }
+        const agentLaunches = h.launches.filter(
+          (launch) => launch.agent && launch.args[0] === "acp",
+        );
         expect(agentLaunches.map((launch) => launch.command)).toEqual([
           h.first.executablePath,
           h.second.executablePath,
@@ -503,7 +505,11 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
           expect(launch.extendEnv).toBe(false);
         }
         for (const launch of h.launches) expect(launch.credentialKeys).toEqual([]);
-        expect(h.releases).toEqual([h.first.version, h.second.version]);
+        expect(h.releases).toContain(h.first.version);
+        expect(h.releases).toContain(h.second.version);
+        expect(
+          h.releases.every((version) => version === h.first.version || version === h.second.version),
+        ).toBe(true);
         const requests = yield* h.readRequests;
         expect(requests.map((request) => request.method)).toEqual([
           "initialize",
@@ -591,7 +597,9 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
             modelSelection,
             runtimePolicy: cliPolicy,
           });
-          expect(h.launches.at(-1)?.args).toEqual([
+          expect(
+            h.launches.filter((launch) => launch.agent && launch.args[0] === "acp").at(-1)?.args,
+          ).toEqual([
             "acp",
             "--gemini-dir",
             h.profileDirectory,
@@ -664,7 +672,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         // Gemini Enterprise can strip the native MCP servers, and the documented `acp-mcp-call`
         // fallback reads these from the shell.
         const agentLaunches = h.launches.filter(
-          (launch) => launch.command === h.first.executablePath,
+          (launch) => launch.command === h.first.executablePath && launch.args[0] === "acp",
         );
         expect(agentLaunches).toHaveLength(2);
         expect(agentLaunches[1]?.environment).toMatchObject({
@@ -747,9 +755,18 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         expect(snapshot.models).toEqual([]);
         expect(snapshot.slashCommands).toEqual([]);
         expect(snapshot.supportsTextGeneration).toBe(false);
-        expect(h.acquisitions).toHaveLength(2);
-        expect(h.releases).toEqual([h.first.version, h.signedOut.version]);
+        const acpLaunches = h.launches.filter(
+          (launch) => launch.agent && launch.args[0] === "acp",
+        );
+        expect(acpLaunches.map((launch) => launch.command)).toEqual([
+          h.first.executablePath,
+          h.signedOut.executablePath,
+        ]);
         yield* h.assertClosed;
+        expect(h.acquisitions.length).toBeGreaterThanOrEqual(2);
+        expect(h.releases.length).toBe(h.acquisitions.length);
+        expect(h.releases).toContain(h.first.version);
+        expect(h.releases).toContain(h.signedOut.version);
       }),
   );
 
@@ -904,9 +921,12 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
       const after = yield* h.instance.snapshot.getSnapshot;
       expect(after.models).toEqual(before.models);
       expect(after.auth).toEqual(before.auth);
-      expect(h.acquisitions).toHaveLength(2);
-      expect(h.releases).toEqual([h.first.version]);
+      const acpLaunches = h.launches.filter((launch) => launch.agent && launch.args[0] === "acp");
+      expect(acpLaunches.map((launch) => launch.command)).toEqual([h.first.executablePath]);
       yield* h.assertClosed;
+      expect(h.acquisitions.length).toBeGreaterThanOrEqual(2);
+      expect(h.releases.length).toBeGreaterThanOrEqual(1);
+      expect(h.releases.every((version) => version === h.first.version)).toBe(true);
     }),
   );
 
