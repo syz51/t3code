@@ -1478,8 +1478,7 @@ const withAgentWire = Effect.fn("McpHttpServer.withAgentWire")(function* <A, E, 
             // A linked environment decodes the result itself, maybe with a schema that needs every field.
             if (caller.client?.linked === true) return call;
             return Effect.map(call, (result) => {
-              if (result instanceof McpSchema.InputRequired || result.isError === true)
-                return result;
+              if (isInputRequired(result) || result.isError === true) return result;
               const compact = compactToolResult(name, params, result.structuredContent);
               return compact === undefined
                 ? result

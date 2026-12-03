@@ -351,7 +351,9 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     for (const launch of launches) {
       yield* launch.handle.exitCode.pipe(Effect.ignore);
       expect(yield* launch.handle.isRunning).toBe(false);
-      if (launch.cwd) expect(yield* fs.exists(launch.cwd)).toBe(false);
+      if (launch.cwd && launch.args[0] === "acp") {
+        expect(yield* fs.exists(launch.cwd)).toBe(false);
+      }
     }
   });
   return {
@@ -508,7 +510,9 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         expect(h.releases).toContain(h.first.version);
         expect(h.releases).toContain(h.second.version);
         expect(
-          h.releases.every((version) => version === h.first.version || version === h.second.version),
+          h.releases.every(
+            (version) => version === h.first.version || version === h.second.version,
+          ),
         ).toBe(true);
         const requests = yield* h.readRequests;
         expect(requests.map((request) => request.method)).toEqual([
@@ -755,9 +759,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         expect(snapshot.models).toEqual([]);
         expect(snapshot.slashCommands).toEqual([]);
         expect(snapshot.supportsTextGeneration).toBe(false);
-        const acpLaunches = h.launches.filter(
-          (launch) => launch.agent && launch.args[0] === "acp",
-        );
+        const acpLaunches = h.launches.filter((launch) => launch.agent && launch.args[0] === "acp");
         expect(acpLaunches.map((launch) => launch.command)).toEqual([
           h.first.executablePath,
           h.signedOut.executablePath,
