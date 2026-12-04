@@ -84,6 +84,9 @@ const backgroundGitProcesses = Semaphore.makeUnsafe(2);
 // The fetch before `git worktree add` downloads everything the remote gained since
 // the last fetch; on busy repositories that alone outlasts the 30s default.
 const FETCH_REMOTE_TIMEOUT_MS = Duration.toMillis(Duration.minutes(5));
+const FETCH_REMOTE_TRANSIENT_RETRIES = 2;
+const FETCH_REMOTE_RETRY_SCHEDULE = Schedule.exponential(Duration.seconds(2));
+const GIT_COMMAND_TIMEOUT_DETAIL = "Git command timed out.";
 const WORKTREE_INDEX_REFRESH_TIMEOUT_MS = Duration.toMillis(Duration.minutes(5));
 const DEFAULT_MAX_OUTPUT_BYTES = 1_000_000;
 const REF_SNAPSHOT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
@@ -724,6 +727,45 @@ function isRefLockFailure(stderr: string): boolean {
         line.trim(),
       ),
     );
+}
+
+const isGitCommandTimeoutError = (error: GitCommandError): boolean =>
+  error.exitCode === undefined && error.detail === GIT_COMMAND_TIMEOUT_DETAIL;
+
+// Permanent auth, repository, and non-retryable HTTP 4xx failures must never retry
+// even when a later line reports a generic hangup.
+const PERMANENT_FETCH_FAILURE_LINE_PATTERN =
+  /^(?:fatal: (?:Authentication failed|could not read (?:Username|Password)|repository .+ not found|.+ does not appear to be a git repository)\b|remote: Repository not found\.?$|error: RPC failed;.*\bHTTP 4(?:0[0-79]|1\d|2[0-8]|[3-9]\d)\b|fatal: unable to access .+: The requested URL returned error: 4(?:0[0-79]|1\d|2[0-8]|[3-9]\d)\b)/i;
+
+// Transient transport drops, connection timeouts, and 5xx responses during fetch.
+// Exclude `remote:` lines so remote hook chatter cannot trigger retries.
+function isTransientFetchNetworkFailure(stderr: string): boolean {
+  const lines = stderr.split(/\r?\n/).map((line) => line.trim());
+  if (
+    lines.some(
+      (line) =>
+        PERMANENT_FETCH_FAILURE_LINE_PATTERN.test(line) ||
+        (!/^remote:/i.test(line) &&
+          (SSH_TRANSPORT_REFUSAL_PATTERN.test(line) ||
+            /permission denied \([a-z-]+(?:,[a-z-]+)*\)/i.test(line))),
+    )
+  ) {
+    return false;
+  }
+  return lines.some(
+    (line) =>
+      !/^remote:/i.test(line) &&
+      (/^(?:ssh: connect to host \S+ port \d+: (?:Connection timed out|Operation timed out)\b|kex_exchange_identification: .*(?:Connection reset by peer|Connection closed by remote host)\b|client_loop: send disconnect: Broken pipe\b)/i.test(
+        line,
+      ) ||
+        /^fatal: unable to access .+: (?:Failed to connect .*(?:timed out|timeout)|Operation timed out|Connection timed out|Recv failure: Connection reset by peer|(?:OpenSSL|LibreSSL) SSL_read: .*Connection reset by peer|SSL_ERROR_SYSCALL|Empty reply from server|HTTP\/2 stream \d+ was not closed cleanly|The requested URL returned error: 50[234]\b)/i.test(
+          line,
+        ) ||
+        /^error: RPC failed; (?:curl (?:18|28|35|52|55|56|92)\b|HTTP 50[234]\b)/i.test(line) ||
+        /^fatal: (?:the remote end hung up unexpectedly|early EOF|fetch-pack: unexpected disconnect while reading sideband packet)\b/i.test(
+          line,
+        )),
+  );
 }
 
 interface Trace2Monitor {
@@ -1534,7 +1576,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             () =>
               new GitCommandError({
                 ...gitCommandContext(commandInput),
-                detail: "Git command timed out.",
+                detail: GIT_COMMAND_TIMEOUT_DETAIL,
               }),
           ),
         ),
@@ -7524,11 +7566,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       fallbackErrorDetail: `git fetch ${input.remoteName} failed`,
       timeoutMs: FETCH_REMOTE_TIMEOUT_MS,
     };
-    // Another fetch in the same repository, such as the background status
-    // poll, can win the race for a remote-tracking ref. The loser fails, but
-    // the ref is free again by the time a rerun needs it, so retry once.
     const runFetch = (fetchArgs: readonly string[]) => {
-      const run = executeGitWithStableDiagnostics(
+      const attempt = executeGitWithStableDiagnostics(
         "GitVcsDriver.fetchRemote",
         input.cwd,
         fetchArgs,
@@ -7537,11 +7576,37 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           allowNonZeroExit: true,
         },
       );
-      return run.pipe(
+      // Another fetch in the same repository, such as the background status
+      // poll, can win the race for a remote-tracking ref. The loser fails, but
+      // the ref is free again by the time a rerun needs it, so retry once.
+      const attemptWithRefLockRetry = attempt.pipe(
         Effect.filterOrElse(
           (result) => !(result.exitCode !== 0 && isRefLockFailure(result.stderr)),
-          (_result) => run,
+          (_result) => attempt,
         ),
+      );
+      return attemptWithRefLockRetry.pipe(
+        Effect.filterOrFail(
+          (result) => !(result.exitCode !== 0 && isTransientFetchNetworkFailure(result.stderr)),
+          (result) => ({ _tag: "TransientFetchFailure" as const, result }),
+        ),
+        Effect.tapError((error) =>
+          error._tag === "TransientFetchFailure" || isGitCommandTimeoutError(error)
+            ? Effect.logWarning("GitVcsDriver.fetchRemote hit a transient failure", {
+                cwd: input.cwd,
+                kind: error._tag === "TransientFetchFailure" ? "network" : "timeout",
+              })
+            : Effect.void,
+        ),
+        Effect.retry({
+          while: (error) =>
+            error._tag === "TransientFetchFailure" || isGitCommandTimeoutError(error),
+          times: FETCH_REMOTE_TRANSIENT_RETRIES,
+          schedule: FETCH_REMOTE_RETRY_SCHEDULE,
+        }),
+        Effect.catchTags({
+          TransientFetchFailure: ({ result }) => Effect.succeed(result),
+        }),
       );
     };
     const fetchAll = runFetch(args).pipe(
