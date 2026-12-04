@@ -2948,6 +2948,106 @@ it.effect("retries a fetch that lost a ref update to another Git process", () =>
   ),
 );
 
+it.effect.each([
+  {
+    name: "recovers after a transient SSH connection timeout",
+    stderr: "ssh: connect to host github.com port 22: Connection timed out",
+    succeedOnAttempt: 2,
+    expectedAttempts: 2,
+    expectedDetail: "fetched",
+  },
+  {
+    name: "recovers after a transient HTTPS reset and hangup",
+    stderr:
+      "error: RPC failed; curl 56 Recv failure: Connection reset by peer\nfatal: the remote end hung up unexpectedly",
+    succeedOnAttempt: 2,
+    expectedAttempts: 2,
+    expectedDetail: "fetched",
+  },
+  {
+    name: "exhausts retries on persistent transient network failure",
+    stderr: "ssh: connect to host github.com port 22: Connection timed out",
+    succeedOnAttempt: null,
+    expectedAttempts: 3,
+    expectedDetail:
+      "Git could not reach the remote. Check the server's network connection and remote host, then retry.",
+  },
+  {
+    name: "does not retry an auth failure followed by a remote hangup",
+    stderr:
+      "git@github.com: Permission denied (gssapi-keyex,publickey).\nfatal: the remote end hung up unexpectedly",
+    succeedOnAttempt: null,
+    expectedAttempts: 1,
+    expectedDetail: "git fetch origin failed",
+  },
+  {
+    name: "does not retry an HTTP 403 RPC failure followed by a remote hangup",
+    stderr:
+      "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403\nfatal: the remote end hung up unexpectedly",
+    succeedOnAttempt: null,
+    expectedAttempts: 1,
+    expectedDetail: "git fetch origin failed",
+  },
+] as const)("fetchRemote transient network handling: $name", (scenario) =>
+  Effect.gen(function* () {
+    const attempts = yield* Ref.make(0);
+    const started = yield* Effect.all([
+      Deferred.make<void>(),
+      Deferred.make<void>(),
+      Deferred.make<void>(),
+    ]);
+    const spawner = ChildProcessSpawner.make((command) =>
+      Effect.gen(function* () {
+        if (!ChildProcess.isStandardCommand(command))
+          return yield* Effect.die("expected Git command");
+        if (command.args[0] !== "fetch") return makeNonRepositoryHandle();
+        const attempt = yield* Ref.updateAndGet(attempts, (count) => count + 1);
+        const startedSignal = started[attempt - 1];
+        if (scenario.succeedOnAttempt !== null && attempt >= scenario.succeedOnAttempt) {
+          if (startedSignal !== undefined) yield* Deferred.succeed(startedSignal, undefined);
+          return makeSuccessfulHandle("");
+        }
+        return ChildProcessSpawner.makeHandle({
+          ...makeNonRepositoryHandle(),
+          exitCode: (startedSignal === undefined
+            ? Effect.void
+            : Deferred.succeed(startedSignal, undefined)
+          ).pipe(Effect.as(ChildProcessSpawner.ExitCode(128))),
+          stderr: Stream.encodeText(Stream.make(scenario.stderr)),
+        });
+      }),
+    );
+    const driver = yield* makeGitVcsDriverCore().pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    );
+    const cwd = yield* makeTmpDir();
+    const fetching = yield* driver
+      .fetchRemote({ cwd, remoteName: "origin", refName: "main" })
+      .pipe(Effect.result, Effect.forkChild({ startImmediately: true }));
+    yield* Deferred.await(started[0]);
+    if (scenario.expectedAttempts >= 2) {
+      yield* TestClock.adjust("2 seconds");
+      yield* Deferred.await(started[1]);
+    }
+    if (scenario.expectedAttempts >= 3) {
+      yield* TestClock.adjust("4 seconds");
+      yield* Deferred.await(started[2]);
+    }
+    const result = yield* Fiber.join(fetching);
+    assert.equal(
+      Result.isFailure(result) ? result.failure.detail : "fetched",
+      scenario.expectedDetail,
+    );
+    assert.equal(yield* Ref.get(attempts), scenario.expectedAttempts);
+  }).pipe(
+    Effect.provide(
+      layerServerConfig.pipe(
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+  ),
+);
+
 it.effect("does not fetch for status when the branch tracks a local branch", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -3131,51 +3231,88 @@ it.effect("cancels a slow submodule checkout without reporting best-effort succe
   ),
 );
 
-// regression: #18537 the fetch before creating a worktree outgrew the 30s default
-it.effect.each(["healthy", "hung"] as const)("bounds a %s remote fetch at five minutes", (fetch) =>
-  Effect.gen(function* () {
-    const started = yield* Deferred.make<void>();
-    const finished = yield* Deferred.make<void>();
-    const spawner = ChildProcessSpawner.make((command) =>
-      Effect.succeed(
-        ChildProcess.isStandardCommand(command) && command.args[0] === "fetch"
-          ? ChildProcessSpawner.makeHandle({
-              ...makeSuccessfulHandle(""),
-              exitCode: Deferred.succeed(started, undefined).pipe(
-                Effect.andThen(Deferred.await(finished)),
-                Effect.as(ChildProcessSpawner.ExitCode(0)),
-              ),
-            })
-          : makeNonRepositoryHandle(),
-      ),
-    );
-    const driver = yield* makeGitVcsDriverCore().pipe(
-      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-    );
-    const fetching = yield* driver
-      .fetchRemote({ cwd: yield* makeTmpDir(), remoteName: "origin" })
-      .pipe(Effect.result, Effect.forkChild({ startImmediately: true }));
-    yield* Deferred.await(started);
-    yield* TestClock.adjust("31 seconds");
-    if (fetch === "healthy") yield* Deferred.succeed(finished, undefined);
-    else {
-      yield* TestClock.adjust("268 seconds");
-      assert.isUndefined(fetching.pollUnsafe());
-      yield* TestClock.adjust("1 second");
-    }
+// regression: #18537 the fetch before creating a worktree outgrew the 30s default;
+// transient stalls also retry boundedly before failing launch.
+it.effect.each(["healthy", "recovers-after-timeout", "hung"] as const)(
+  "bounds and retries a %s remote fetch at five minutes per attempt",
+  (fetch) =>
+    Effect.gen(function* () {
+      const attempts = yield* Ref.make(0);
+      const started = yield* Effect.all([
+        Deferred.make<void>(),
+        Deferred.make<void>(),
+        Deferred.make<void>(),
+      ]);
+      const finished = yield* Deferred.make<void>();
+      const spawner = ChildProcessSpawner.make((command) =>
+        Effect.gen(function* () {
+          if (!ChildProcess.isStandardCommand(command) || command.args[0] !== "fetch") {
+            return makeNonRepositoryHandle();
+          }
+          const attempt = yield* Ref.updateAndGet(attempts, (count) => count + 1);
+          const startedSignal = started[attempt - 1];
+          if (fetch === "recovers-after-timeout" && attempt === 2) {
+            if (startedSignal !== undefined) yield* Deferred.succeed(startedSignal, undefined);
+            return makeSuccessfulHandle("");
+          }
+          return ChildProcessSpawner.makeHandle({
+            ...makeSuccessfulHandle(""),
+            exitCode: (startedSignal === undefined
+              ? Effect.void
+              : Deferred.succeed(startedSignal, undefined)
+            ).pipe(
+              Effect.andThen(Deferred.await(finished)),
+              Effect.as(ChildProcessSpawner.ExitCode(0)),
+            ),
+          });
+        }),
+      );
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      );
+      const fetching = yield* driver
+        .fetchRemote({ cwd: yield* makeTmpDir(), remoteName: "origin" })
+        .pipe(Effect.result, Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(started[0]);
+      yield* TestClock.adjust("31 seconds");
+      if (fetch === "healthy") {
+        yield* Deferred.succeed(finished, undefined);
+      } else if (fetch === "recovers-after-timeout") {
+        yield* TestClock.adjust("268 seconds");
+        assert.isUndefined(fetching.pollUnsafe());
+        yield* TestClock.adjust("1 second");
+        yield* TestClock.adjust("2 seconds");
+        yield* Deferred.await(started[1]);
+      } else {
+        yield* TestClock.adjust("268 seconds");
+        assert.isUndefined(fetching.pollUnsafe());
+        yield* TestClock.adjust("1 second");
+        yield* TestClock.adjust("2 seconds");
+        yield* Deferred.await(started[1]);
+        yield* TestClock.adjust("300 seconds");
+        yield* TestClock.adjust("4 seconds");
+        yield* Deferred.await(started[2]);
+        yield* TestClock.adjust("299 seconds");
+        assert.isUndefined(fetching.pollUnsafe());
+        yield* TestClock.adjust("1 second");
+      }
 
-    const result = yield* Fiber.join(fetching);
-    assert.equal(
-      Result.isFailure(result) ? result.failure.detail : "fetched",
-      fetch === "healthy" ? "fetched" : "Git command timed out.",
-    );
-  }).pipe(
-    Effect.provide(
-      layerServerConfig.pipe(
-        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      const result = yield* Fiber.join(fetching);
+      assert.equal(
+        Result.isFailure(result) ? result.failure.detail : "fetched",
+        fetch === "hung" ? "Git command timed out." : "fetched",
+      );
+      assert.equal(
+        yield* Ref.get(attempts),
+        fetch === "healthy" ? 1 : fetch === "recovers-after-timeout" ? 2 : 3,
+      );
+    }).pipe(
+      Effect.provide(
+        layerServerConfig.pipe(
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
       ),
     ),
-  ),
 );
 
 describe("rejected git refs", () => {
