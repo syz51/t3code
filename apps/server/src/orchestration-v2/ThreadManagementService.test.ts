@@ -4,6 +4,7 @@ import {
   EnvironmentId,
   MessageId,
   type OrchestrationV2Command,
+  type OrchestrationV2ServerCommand,
   type OrchestrationV2Run,
   type OrchestrationV2ProviderThread,
   ProviderThreadId,
@@ -1427,4 +1428,366 @@ it.effect(
         expect(yield* Queue.size(started)).toBe(0);
       }).pipe(Effect.provide(layerTest));
     }),
+);
+
+it.effect(
+  "deleteArchivedThread deletes an archived thread with closed/merged/dismissed PRs, finished subagents, and leaves its worktree untouched",
+  () => {
+    const projectId = ProjectId.make("project:thread-management:delete-ok");
+    const threadId = ThreadId.make("thread:thread-management:delete-ok");
+    const subagentId = ThreadId.make("thread:thread-management:delete-ok-subagent");
+    const commandId = CommandId.make("command:thread-management:delete-ok");
+    const dispatched: Array<OrchestrationV2ServerCommand> = [];
+    const projections = new Map<ThreadId, OrchestrationV2ThreadProjection>([
+      [
+        threadId,
+        {
+          thread: {
+            id: threadId,
+            projectId,
+            deletedAt: null,
+            archivedAt: DateTime.makeUnsafe("2026-11-13T07:00:00.000Z"),
+            worktreePath: "/worktrees/preserved",
+            lineage: { parentThreadId: null, relationshipToParent: null, sideChat: false },
+            pullRequests: [
+              {
+                host: "github.com",
+                repository: "syz51/t3code",
+                number: 10,
+                url: "https://github.com/syz51/t3code/pull/10",
+                source: "manual",
+                linkedAt: "2026-11-12T00:00:00.000Z",
+                snapshot: { state: "merged" },
+                stack: null,
+              },
+              {
+                host: "github.com",
+                repository: "syz51/t3code",
+                number: 11,
+                url: "https://github.com/syz51/t3code/pull/11",
+                source: "manual",
+                linkedAt: "2026-11-12T00:00:00.000Z",
+                snapshot: { state: "closed" },
+                stack: null,
+              },
+              {
+                host: "github.com",
+                repository: "syz51/t3code",
+                number: 12,
+                url: "https://github.com/syz51/t3code/pull/12",
+                source: "stack-dismissed",
+                linkedAt: "2026-11-12T00:00:00.000Z",
+                snapshot: { state: "open" },
+                stack: null,
+              },
+            ],
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
+          },
+          runs: [{ id: RunId.make("run:done"), status: "completed" }],
+        } as unknown as OrchestrationV2ThreadProjection,
+      ],
+      [
+        subagentId,
+        {
+          thread: {
+            id: subagentId,
+            projectId,
+            deletedAt: null,
+            archivedAt: null,
+            lineage: {
+              parentThreadId: threadId,
+              relationshipToParent: "subagent",
+              sideChat: false,
+            },
+            pullRequests: [],
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
+          },
+          runs: [{ id: RunId.make("run:subagent-done"), status: "completed" }],
+        } as unknown as OrchestrationV2ThreadProjection,
+      ],
+    ]);
+    const layerTest = ThreadManagementService.layer.pipe(
+      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+      Layer.provide(
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          getThreadRecords: (id) => Effect.succeed(projections.get(id)!),
+          deleteThreadWithGuard: (input) =>
+            input.guard([subagentId]).pipe(
+              Effect.andThen(
+                Effect.sync(() => {
+                  dispatched.push({
+                    type: "thread.delete",
+                    commandId: input.commandId,
+                    threadId: input.threadId,
+                  });
+                  return { sequence: 42, storedEvents: [] } as never;
+                }),
+              ),
+            ),
+        }),
+      ),
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(layerReceiptsTest),
+    );
+
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const result = yield* threads.deleteArchivedThread({ projectId, threadId, commandId });
+      expect(result).toEqual({ sequence: 42 });
+      expect(dispatched).toEqual([{ type: "thread.delete", commandId, threadId }]);
+    }).pipe(Effect.provide(layerTest));
+  },
+);
+
+it.effect.each([
+  {
+    label: "an unarchived thread",
+    thread: { archivedAt: null },
+    runs: [],
+    reason: "not_archived" as const,
+  },
+  {
+    label: "an archived thread with a running run",
+    thread: { archivedAt: DateTime.makeUnsafe("2026-11-13T07:00:00.000Z") },
+    runs: [{ id: RunId.make("run:active"), status: "running" as const }],
+    reason: "active_run" as const,
+  },
+  {
+    label: "an archived thread with a queued run",
+    thread: { archivedAt: DateTime.makeUnsafe("2026-11-13T07:00:00.000Z") },
+    runs: [{ id: RunId.make("run:queued"), status: "queued" as const }],
+    reason: "active_run" as const,
+  },
+  {
+    label: "an archived thread with a waiting run",
+    thread: { archivedAt: DateTime.makeUnsafe("2026-11-13T07:00:00.000Z") },
+    runs: [{ id: RunId.make("run:waiting"), status: "waiting" as const }],
+    reason: "active_run" as const,
+  },
+  {
+    label: "an archived thread with an open linked PR",
+    thread: {
+      archivedAt: DateTime.makeUnsafe("2026-11-13T07:00:00.000Z"),
+      pullRequests: [
+        {
+          host: "github.com",
+          repository: "syz51/t3code",
+          number: 99,
+          url: "https://github.com/syz51/t3code/pull/99",
+          source: "manual",
+          linkedAt: "2026-11-13T00:00:00.000Z",
+          snapshot: { state: "open" },
+          stack: null,
+        },
+      ],
+    },
+    runs: [],
+    reason: "open_pull_request" as const,
+  },
+  {
+    label: "an archived thread with an unsynced linked PR snapshot",
+    thread: {
+      archivedAt: DateTime.makeUnsafe("2026-11-13T07:00:00.000Z"),
+      pullRequests: [
+        {
+          host: "github.com",
+          repository: "syz51/t3code",
+          number: 100,
+          url: "https://github.com/syz51/t3code/pull/100",
+          source: "manual",
+          linkedAt: "2026-11-13T00:00:00.000Z",
+          snapshot: null,
+          stack: null,
+        },
+      ],
+    },
+    runs: [],
+    reason: "open_pull_request" as const,
+  },
+  {
+    label: "an archived thread with a legacy linkedPullRequest",
+    thread: {
+      archivedAt: DateTime.makeUnsafe("2026-11-13T07:00:00.000Z"),
+      linkedPullRequest: {
+        repository: "syz51/t3code",
+        number: 101,
+        url: "https://github.com/syz51/t3code/pull/101",
+      },
+    },
+    runs: [],
+    reason: "open_pull_request" as const,
+  },
+])("deleteArchivedThread refuses $label", ({ thread, runs, reason }) => {
+  const projectId = ProjectId.make("project:thread-management:delete-guard");
+  const threadId = ThreadId.make("thread:thread-management:delete-guard");
+  const dispatched: Array<OrchestrationV2ServerCommand> = [];
+  const layerTest = ThreadManagementService.layer.pipe(
+    Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+    Layer.provide(
+      Layer.mock(Orchestrator.OrchestratorV2)({
+        getThreadRecords: () =>
+          Effect.succeed({
+            thread: {
+              id: threadId,
+              projectId,
+              deletedAt: null,
+              lineage: { parentThreadId: null, relationshipToParent: null, sideChat: false },
+              modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
+              ...thread,
+            },
+            runs,
+          } as unknown as OrchestrationV2ThreadProjection),
+        deleteThreadWithGuard: (input) =>
+          input.guard([]).pipe(
+            Effect.andThen(
+              Effect.sync(() => {
+                dispatched.push({
+                  type: "thread.delete",
+                  commandId: input.commandId,
+                  threadId: input.threadId,
+                });
+                return { sequence: 1, storedEvents: [] } as never;
+              }),
+            ),
+          ),
+      }),
+    ),
+    Layer.provide(ServerSettings.layerTest()),
+    Layer.provide(layerReceiptsTest),
+  );
+
+  return Effect.gen(function* () {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const error = yield* Effect.flip(
+      threads.deleteArchivedThread({
+        projectId,
+        threadId,
+        commandId: CommandId.make("command:thread-management:delete-guard"),
+      }),
+    );
+    expect(error).toBeInstanceOf(ThreadManagementService.ThreadManagementDeleteGuardError);
+    expect(error).toMatchObject({ threadId, reason });
+    expect(dispatched).toEqual([]);
+  }).pipe(Effect.provide(layerTest));
+});
+
+it.effect.each([
+  {
+    label: "an unarchived cascaded side chat",
+    child: {
+      archivedAt: null,
+      lineage: { parentThreadId: null, relationshipToParent: null, sideChat: true },
+    },
+    runs: [],
+    reason: "not_archived" as const,
+  },
+  {
+    label: "a cascaded subagent with an active run",
+    child: {
+      archivedAt: null,
+      lineage: {
+        parentThreadId: ThreadId.make("thread:thread-management:delete-cascade"),
+        relationshipToParent: "subagent",
+        sideChat: false,
+      },
+    },
+    runs: [{ id: RunId.make("run:child-active"), status: "running" as const }],
+    reason: "active_run" as const,
+  },
+  {
+    label: "an archived cascaded side chat with an open linked PR",
+    child: {
+      archivedAt: DateTime.makeUnsafe("2026-11-13T07:00:00.000Z"),
+      lineage: { parentThreadId: null, relationshipToParent: null, sideChat: true },
+      pullRequests: [
+        {
+          host: "github.com",
+          repository: "syz51/t3code",
+          number: 202,
+          url: "https://github.com/syz51/t3code/pull/202",
+          source: "manual",
+          linkedAt: "2026-11-13T00:00:00.000Z",
+          snapshot: { state: "open" },
+          stack: null,
+        },
+      ],
+    },
+    runs: [],
+    reason: "open_pull_request" as const,
+  },
+])(
+  "deleteArchivedThread refuses deletion when a cascaded child is $label",
+  ({ child, runs, reason }) => {
+    const projectId = ProjectId.make("project:thread-management:delete-cascade");
+    const threadId = ThreadId.make("thread:thread-management:delete-cascade");
+    const childId = ThreadId.make("thread:thread-management:delete-cascade-child");
+    const dispatched: Array<OrchestrationV2ServerCommand> = [];
+    const projections = new Map<ThreadId, OrchestrationV2ThreadProjection>([
+      [
+        threadId,
+        {
+          thread: {
+            id: threadId,
+            projectId,
+            deletedAt: null,
+            archivedAt: DateTime.makeUnsafe("2026-11-13T07:00:00.000Z"),
+            lineage: { parentThreadId: null, relationshipToParent: null, sideChat: false },
+            pullRequests: [],
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
+          },
+          runs: [],
+        } as unknown as OrchestrationV2ThreadProjection,
+      ],
+      [
+        childId,
+        {
+          thread: {
+            id: childId,
+            projectId,
+            deletedAt: null,
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
+            ...child,
+          },
+          runs,
+        } as unknown as OrchestrationV2ThreadProjection,
+      ],
+    ]);
+    const layerTest = ThreadManagementService.layer.pipe(
+      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+      Layer.provide(
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          getThreadRecords: (id) => Effect.succeed(projections.get(id)!),
+          deleteThreadWithGuard: (input) =>
+            input.guard([childId]).pipe(
+              Effect.andThen(
+                Effect.sync(() => {
+                  dispatched.push({
+                    type: "thread.delete",
+                    commandId: input.commandId,
+                    threadId: input.threadId,
+                  });
+                  return { sequence: 1, storedEvents: [] } as never;
+                }),
+              ),
+            ),
+        }),
+      ),
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(layerReceiptsTest),
+    );
+
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const error = yield* Effect.flip(
+        threads.deleteArchivedThread({
+          projectId,
+          threadId,
+          commandId: CommandId.make("command:thread-management:delete-cascade"),
+        }),
+      );
+      expect(error).toBeInstanceOf(ThreadManagementService.ThreadManagementDeleteGuardError);
+      expect(error).toMatchObject({ threadId: childId, reason });
+      expect(dispatched).toEqual([]);
+    }).pipe(Effect.provide(layerTest));
+  },
 );

@@ -456,4 +456,29 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       return { sequence: result.sequence };
     }),
   ),
+  t3_thread_delete: writesThread((input) =>
+    Effect.gen(function* () {
+      const { threads, projection } = yield* readThread(input.threadId);
+      return yield* threads
+        .deleteArchivedThread({
+          projectId: projection.thread.projectId,
+          threadId: projection.thread.id,
+          commandId: yield* newCommandId(),
+        })
+        .pipe(
+          Effect.mapError((error) =>
+            error._tag === "ThreadManagementDeleteGuardError"
+              ? new OrchestratorMcpFailure({ code: "invalid_request", message: error.message })
+              : error._tag === "ThreadManagementThreadNotFoundError"
+                ? new OrchestratorMcpFailure({
+                    code: "thread_not_found",
+                    message: "The thread was not found.",
+                  })
+                : error._tag === "ThreadManagementProjectionLoadError"
+                  ? unavailable()
+                  : dispatchFailure(error),
+          ),
+        );
+    }),
+  ),
 });

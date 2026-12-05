@@ -255,12 +255,27 @@ const SubmitOutputTool = Tool.make("t3_submit_output", {
   .annotate(Tool.Destructive, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+const ThreadDeleteTool = Tool.make("t3_thread_delete", {
+  ...commandTool,
+  description:
+    "Delete an archived thread with no active run and no linked open pull request. Leaves any git worktree untouched.",
+  parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    threadId: ThreadId,
+  }),
+})
+  .annotate(Tool.Title, "Delete an archived thread")
+  .annotate(Tool.Destructive, true)
+  // Outside clients and the CLI delete archived threads; in-thread agents are never offered it.
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromThreads);
+
 export const ThreadToolkit = Toolkit.make(
   ScheduledTaskRunTool,
   ThreadSearchTool,
   ThreadConfigureTool,
   ThreadTransferTool,
   ThreadOrganizeTool,
+  ThreadDeleteTool,
   PendingRequestTool,
   QueueTool,
   SubmitOutputTool,

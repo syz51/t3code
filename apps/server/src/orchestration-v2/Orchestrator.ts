@@ -476,6 +476,12 @@ export interface OrchestratorV2Shape {
   readonly dispatch: (
     command: OrchestrationV2ServerCommand,
   ) => Effect.Effect<OrchestratorV2DispatchResult, OrchestratorV2Error>;
+  /** Runs `guard` under the deletion and thread locks for the target and every cascaded child before dispatching `thread.delete`. */
+  readonly deleteThreadWithGuard: <E, R>(input: {
+    readonly commandId: CommandId;
+    readonly threadId: ThreadId;
+    readonly guard: (cascadeIds: ReadonlyArray<ThreadId>) => Effect.Effect<void, E, R>;
+  }) => Effect.Effect<OrchestratorV2DispatchResult, E | OrchestratorV2Error, R>;
   readonly autoArmLimitRecovery: (input: {
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
@@ -17903,6 +17909,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       : dispatch;
   });
 
+  const deleteThreadWithGuard: OrchestratorV2Shape["deleteThreadWithGuard"] = Effect.fn(
+    "Orchestrator.deleteThreadWithGuard",
+  )(function* (input) {
+    const command: Extract<OrchestrationV2ServerCommand, { readonly type: "thread.delete" }> = {
+      type: "thread.delete",
+      commandId: input.commandId,
+      threadId: input.threadId,
+    };
+    return yield* threadDispatch.withDeletionLock(
+      threadDispatch.withLock(
+        input.threadId,
+        liveDeletionCascadeIds(input.threadId).pipe(
+          Effect.flatMap((cascadeIds) =>
+            cascadeIds.reduceRight(
+              (locked, cascadeId) => threadDispatch.withLock(cascadeId, locked),
+              input
+                .guard(cascadeIds)
+                .pipe(Effect.andThen(dispatchWithReceiptEffect(command, cascadeIds))),
+            ),
+          ),
+        ),
+      ),
+    );
+  });
+
   const interruptRunFollowingRestart: OrchestratorV2Shape["interruptRunFollowingRestart"] =
     Effect.fn("Orchestrator.interruptRunFollowingRestart")(function* (command) {
       return yield* threadDispatch.withLock(
@@ -18510,6 +18541,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return effectOutbox.awaitSettled(`effect:restart-continuation:${run.id}`).pipe(Effect.ignore);
     }),
     dispatch: dispatchWithReceipt,
+    deleteThreadWithGuard,
     autoArmLimitRecovery: Effect.fn("OrchestratorV2.autoArmLimitRecovery")(function (input) {
       return threadDispatch.withLock(
         input.threadId,

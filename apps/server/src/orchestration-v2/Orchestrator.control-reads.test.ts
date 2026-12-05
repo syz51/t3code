@@ -3676,3 +3676,101 @@ it.effect("a message waits for the worktree a launch is still preparing", () =>
     assert.lengthOf(projection.runs, 1);
   }).pipe(Effect.provide(Layer.mergeAll(layerTest, WorktreeSetupTracker.layer))),
 );
+
+it.effect(
+  "deleteThreadWithGuard passes live cascaded side chats under lock and only commits when the guard passes",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const projectId = ProjectId.make("project:guarded-delete");
+      const parentId = ThreadId.make("thread:guarded-delete:parent");
+      const sideChatId = ThreadId.make("thread:guarded-delete:side-chat");
+
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-guarded-parent"),
+        threadId: parentId,
+        projectId,
+        title: "Guarded parent",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.fork",
+        commandId: CommandId.make("fork-guarded-side-chat"),
+        sourceThreadId: parentId,
+        targetThreadId: sideChatId,
+        sourcePoint: { type: "latest_stable" },
+        sideChat: true,
+        title: "Side chat",
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("archive-guarded-parent"),
+        threadId: parentId,
+      });
+
+      const observedCascade: Array<ReadonlyArray<ThreadId>> = [];
+      const gate = yield* Deferred.make<void>();
+      const entered = yield* Deferred.make<void>();
+
+      const refused = yield* orchestrator
+        .deleteThreadWithGuard({
+          commandId: CommandId.make("guarded-delete-refused"),
+          threadId: parentId,
+          guard: (cascadeIds) =>
+            Effect.gen(function* () {
+              observedCascade.push(cascadeIds);
+              yield* Deferred.succeed(entered, undefined);
+              yield* Deferred.await(gate);
+              return yield* Effect.fail("blocked_by_guard");
+            }),
+        })
+        .pipe(Effect.forkChild);
+
+      yield* Deferred.await(entered);
+      // A concurrent unarchive must block behind the held thread lock until the guard finishes.
+      const unarchive = yield* orchestrator
+        .dispatch({
+          type: "thread.unarchive",
+          commandId: CommandId.make("unarchive-during-guard"),
+          threadId: parentId,
+        })
+        .pipe(Effect.forkChild);
+      yield* Effect.yieldNow;
+      assert.isNotNull((yield* projections.getThread(parentId)).archivedAt);
+
+      yield* Deferred.succeed(gate, undefined);
+      assert.equal(yield* Fiber.join(refused).pipe(Effect.flip), "blocked_by_guard");
+      yield* Fiber.join(unarchive);
+      assert.isNull((yield* projections.getThread(parentId)).deletedAt);
+      assert.isNull((yield* projections.getThread(sideChatId)).deletedAt);
+      assert.isNull((yield* projections.getThread(parentId)).archivedAt);
+
+      yield* orchestrator.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("rearchive-guarded-parent"),
+        threadId: parentId,
+      });
+      yield* orchestrator.deleteThreadWithGuard({
+        commandId: CommandId.make("guarded-delete-ok"),
+        threadId: parentId,
+        guard: (cascadeIds) =>
+          Effect.sync(() => {
+            observedCascade.push(cascadeIds);
+          }),
+      });
+
+      assert.deepEqual(observedCascade, [[sideChatId], [sideChatId]]);
+      assert.isNotNull((yield* projections.getThread(parentId)).deletedAt);
+      assert.isNotNull((yield* projections.getThread(sideChatId)).deletedAt);
+    }).pipe(Effect.provide(layerTest)),
+);
