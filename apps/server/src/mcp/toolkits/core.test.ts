@@ -1882,3 +1882,118 @@ it.effect(
     );
   },
 );
+
+it.effect(
+  "t3_thread_delete is hidden from thread callers, enforces outside client access, and surfaces guard refusals",
+  () => {
+    const targetId = ThreadId.make("thread:delete-target");
+    const shell = McpToolAccessTestkit.liveThreadShell(targetId);
+    const deleted: Array<{ readonly projectId: string; readonly threadId: string }> = [];
+    let guardError: ThreadManagement.ThreadManagementDeleteGuardError | undefined;
+    const callDelete = (invocation: McpInvocationContext.McpInvocationScope) =>
+      Effect.gen(function* () {
+        const server = yield* McpServer.McpServer;
+        return yield* server
+          .callTool({ name: "t3_thread_delete", arguments: { threadId: targetId } })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+      });
+
+    return Effect.gen(function* () {
+      const threadRefusal = yield* Effect.flip(callDelete(scope));
+      expect(threadRefusal.message).toBe("Tool 't3_thread_delete' not found");
+
+      const readOnlyResult = yield* callDelete(clientScope("read-only"));
+      expect(readOnlyResult.isError).toBe(true);
+      expect(declaredFailure(readOnlyResult)).toMatchObject({ code: "capability_denied" });
+
+      guardError = new ThreadManagement.ThreadManagementDeleteGuardError({
+        threadId: targetId,
+        reason: "not_archived",
+      });
+      const guardResult = yield* callDelete(clientScope("full-access"));
+      expect(guardResult.isError).toBe(true);
+      expect(declaredFailure(guardResult)).toMatchObject({
+        code: "invalid_request",
+        message: guardError.message,
+      });
+
+      guardError = undefined;
+      const okResult = yield* callDelete(clientScope("full-access"));
+      expect(okResult.isError).toBe(false);
+      expect(okResult.structuredContent).toEqual({ sequence: 19 });
+      expect(deleted).toEqual([{ projectId: shell.projectId, threadId: targetId }]);
+    }).pipe(
+      Effect.provide(
+        layerThreadToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(NodeCrypto.layer),
+          Layer.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: (id) => Effect.succeed(id === targetId ? shell : null),
+              getProjectThreadRecords: () =>
+                Effect.succeed(McpToolAccessTestkit.idleThreadProjection(shell)),
+              deleteArchivedThread: (input) =>
+                guardError !== undefined
+                  ? Effect.fail(guardError)
+                  : Effect.sync(() => {
+                      deleted.push({ projectId: input.projectId, threadId: input.threadId });
+                      return { sequence: 19 };
+                    }),
+            }),
+          ),
+        ),
+      ),
+    );
+  },
+);
+
+it.effect("t3_thread_organize archive and unarchive work for outside clients", () => {
+  const targetId = ThreadId.make("thread:archive-target");
+  const shell = McpToolAccessTestkit.liveThreadShell(targetId);
+  const commands: Array<{ readonly type: string; readonly threadId: string }> = [];
+
+  return Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    for (const action of ["archive", "unarchive"] as const) {
+      const result = yield* server
+        .callTool({ name: "t3_thread_organize", arguments: { threadId: targetId, action } })
+        .pipe(
+          Effect.provideService(
+            McpInvocationContext.McpInvocationContext,
+            clientScope("full-access"),
+          ),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+      expect(result.isError).toBe(false);
+      expect(result.structuredContent).toEqual({ sequence: commands.length });
+    }
+    expect(commands).toEqual([
+      { type: "thread.archive", threadId: targetId },
+      { type: "thread.unarchive", threadId: targetId },
+    ]);
+  }).pipe(
+    Effect.provide(
+      layerThreadToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: (id) => Effect.succeed(id === targetId ? shell : null),
+            getProjectThreadRecords: () =>
+              Effect.succeed(McpToolAccessTestkit.idleThreadProjection(shell)),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                if ("threadId" in command) {
+                  commands.push({ type: command.type, threadId: command.threadId });
+                }
+                return { sequence: commands.length, storedEvents: [] } as never;
+              }),
+          }),
+        ),
+      ),
+    ),
+  );
+});

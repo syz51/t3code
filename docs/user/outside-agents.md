@@ -49,9 +49,13 @@ id=$(t3 thread start . "Find why the tests are slow")
 t3 thread send "$id" "Now fix it" --wait
 t3 thread show "$id"
 t3 thread interrupt "$id"
+t3 thread archive "$id"
+t3 thread unarchive "$id"
+t3 thread delete "$id"
 t3 thread list
 ```
 
-- By default, `start` uses the project's configured new-thread workspace (a new worktree from its default branch or the project folder). Pass `--worktree <base-branch>`, `--local` (force the project folder), `--title` / `--generate-title`, `--provider <id> --model <slug>`, `--option id=value` (e.g. `reasoningEffort=high` for Codex, `effort=high` for Claude), or `-` to read the prompt from stdin. Use `interrupt` to stop a thread's running turn.
+- By default, `start` uses the project's configured new-thread workspace (a new worktree from its default branch or the project folder). Pass `--worktree <base-branch>`, `--local` (force the project folder), `--title` / `--generate-title`, `--provider <id> --model <slug>`, `--option id=value` (e.g. `reasoningEffort=high` for Codex, `effort=high` for Claude), or `-` to read the prompt from stdin. Use `interrupt` to stop a thread's running turn, and `archive` / `unarchive` to archive or restore a thread.
+- `delete` permanently removes a thread only when it is already archived, has no active or queued run, and has no linked open pull request. Any git worktree on disk is left untouched.
 - `send` defaults to `--mode queue` (starts an idle thread or queues the next turn). Pass `--mode auto` to steer a running turn (or start/queue otherwise), `--mode steer` to steer a running turn mid-flight, or `--mode restart` to interrupt and restart a running turn.
 - `--wait` prints the reply and exits `1` on failure/stop or `2` when waiting for user input. Add `--json` for structured output including the thread ID.

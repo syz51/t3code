@@ -67,7 +67,10 @@ import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { projectedRowEncodedBytes } from "./threadHistoryPaging.ts";
-import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
+import {
+  threadPullRequestsOf,
+  visibleThreadPullRequests,
+} from "../sourceControl/threadPullRequests.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { DispatchModeLimit, exceededDispatchModeLimit } from "./DispatchModeLimit.ts";
@@ -277,6 +280,25 @@ export class ThreadManagementThreadArchivedError extends Schema.TaggedError<Thre
 ) {
   override get message(): string {
     return `Thread ${this.threadId} is archived and cannot receive messages.`;
+  }
+}
+
+export class ThreadManagementDeleteGuardError extends Schema.TaggedError<ThreadManagementDeleteGuardError>()(
+  "ThreadManagementDeleteGuardError",
+  {
+    threadId: ThreadId,
+    reason: Schema.Literals(["not_archived", "active_run", "open_pull_request"]),
+  },
+) {
+  override get message(): string {
+    switch (this.reason) {
+      case "not_archived":
+        return `Thread ${this.threadId} is not archived. Archive it before deleting.`;
+      case "active_run":
+        return `Thread ${this.threadId} has an active run and cannot be deleted.`;
+      case "open_pull_request":
+        return `Thread ${this.threadId} has a linked open pull request and cannot be deleted.`;
+    }
   }
 }
 
@@ -539,6 +561,18 @@ export interface ThreadManagementServiceShape {
   }) => Effect.Effect<
     { readonly sequence: number } | { readonly settlesWhenTurnEnds: true },
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
+  >;
+  readonly deleteArchivedThread: (input: {
+    readonly projectId: ProjectId;
+    readonly threadId: ThreadId;
+    readonly commandId: CommandId;
+  }) => Effect.Effect<
+    { readonly sequence: number },
+    | ThreadManagementDeleteGuardError
+    | ThreadManagementThreadNotFoundError
+    | ThreadManagementProjectionLoadError
+    | ThreadManagementProviderInstanceDisabledError
+    | Orchestrator.OrchestratorV2Error
   >;
   readonly interruptThread: (
     input: ThreadManagementInterruptInput,
@@ -1427,6 +1461,103 @@ const make = Effect.gen(function* () {
     return { sequence: result.sequence };
   });
 
+  const deleteArchivedThread: ThreadManagementServiceShape["deleteArchivedThread"] = Effect.fn(
+    "ThreadManagementService.deleteArchivedThread",
+  )(function* (input) {
+    yield* ensureCommandTranscripts({
+      type: "thread.delete",
+      commandId: input.commandId,
+      threadId: input.threadId,
+    });
+    const loadForDeleteGuard = (threadId: ThreadId) =>
+      orchestrator
+        .getThreadRecords(threadId, ["runs"], {
+          runStatuses: ["queued", ...ACTIVE_RUN_STATUSES],
+        })
+        .pipe(
+          Effect.mapError((cause) =>
+            cause._tag === "OrchestratorProjectionError" &&
+            typeof cause.cause === "object" &&
+            cause.cause !== null &&
+            "_tag" in cause.cause &&
+            cause.cause._tag === "ProjectionStoreThreadNotFoundError"
+              ? new ThreadManagementThreadNotFoundError({
+                  projectId: input.projectId,
+                  threadId,
+                })
+              : new ThreadManagementProjectionLoadError({
+                  projectId: input.projectId,
+                  threadId,
+                  cause,
+                }),
+          ),
+        );
+    const hasOpenPullRequest = (thread: OrchestrationV2ThreadProjection["thread"]) =>
+      visibleThreadPullRequests(threadPullRequestsOf(thread)).some(
+        (link) => link.snapshot?.state !== "merged" && link.snapshot?.state !== "closed",
+      );
+    const result = yield* orchestrator.deleteThreadWithGuard({
+      commandId: input.commandId,
+      threadId: input.threadId,
+      // Shares the enclosing deleteArchivedThread span while running under the orchestrator locks.
+      guard: Effect.fnUntraced(function* (cascadeIds) {
+        const target = yield* loadForDeleteGuard(input.threadId);
+        if (target.thread.projectId !== input.projectId || target.thread.deletedAt !== null) {
+          return yield* new ThreadManagementThreadNotFoundError({
+            projectId: input.projectId,
+            threadId: input.threadId,
+          });
+        }
+        if (target.thread.archivedAt === null) {
+          return yield* new ThreadManagementDeleteGuardError({
+            threadId: input.threadId,
+            reason: "not_archived",
+          });
+        }
+        if (target.runs.some((run) => !isTerminalRunStatus(run.status))) {
+          return yield* new ThreadManagementDeleteGuardError({
+            threadId: input.threadId,
+            reason: "active_run",
+          });
+        }
+        if (hasOpenPullRequest(target.thread)) {
+          return yield* new ThreadManagementDeleteGuardError({
+            threadId: input.threadId,
+            reason: "open_pull_request",
+          });
+        }
+        for (const cascadeId of cascadeIds) {
+          const child = yield* loadForDeleteGuard(cascadeId).pipe(
+            Effect.catchTags({
+              ThreadManagementThreadNotFoundError: () => Effect.succeed(null),
+            }),
+          );
+          if (child === null || child.thread.deletedAt !== null) continue;
+          // Side chats follow parent archive, so an unarchived one was kept alive deliberately.
+          if (child.thread.lineage.sideChat === true && child.thread.archivedAt === null) {
+            return yield* new ThreadManagementDeleteGuardError({
+              threadId: cascadeId,
+              reason: "not_archived",
+            });
+          }
+          if (child.runs.some((run) => !isTerminalRunStatus(run.status))) {
+            return yield* new ThreadManagementDeleteGuardError({
+              threadId: cascadeId,
+              reason: "active_run",
+            });
+          }
+          if (hasOpenPullRequest(child.thread)) {
+            return yield* new ThreadManagementDeleteGuardError({
+              threadId: cascadeId,
+              reason: "open_pull_request",
+            });
+          }
+        }
+      }),
+    });
+    return { sequence: result.sequence };
+  });
+
   const interruptThread: ThreadManagementServiceShape["interruptThread"] = Effect.fn(
     "ThreadManagementService.interruptThread",
   )(function* (input) {
@@ -2075,6 +2206,7 @@ const make = Effect.gen(function* () {
     waitForThread,
     settleAfterRun,
     settleThread,
+    deleteArchivedThread,
     interruptThread,
     stopDelegatedTasks,
     stopWorkflow,

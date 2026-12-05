@@ -1634,3 +1634,206 @@ it.effect("send --help documents --mode choices and default behavior", () =>
     assert.include(help, "running");
   }).pipe(Effect.provide(Layer.mergeAll(cliTestLayer, Layer.fresh(TestConsole.layer)))),
 );
+
+it.effect("archive and unarchive call t3_thread_organize and format text and json output", () =>
+  Effect.gen(function* () {
+    const baseDir = yield* makeRunningBaseDir("t3-thread-archive-");
+    const calls: Array<{ readonly tool: string; readonly args: Record<string, unknown> }> = [];
+    let sequence = 10;
+    using _session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
+      Effect.succeed({
+        call: (tool, args) => {
+          calls.push({ tool, args });
+          sequence += 1;
+          return Effect.succeed({ structuredContent: { sequence } });
+        },
+      }),
+    );
+
+    yield* Command.runWith(threadCommand, { version: "0.0.0" })([
+      "archive",
+      threadId,
+      "--base-dir",
+      baseDir,
+    ]);
+    assert.strictEqual((yield* TestConsole.logLines).at(-1), "Archived.");
+
+    yield* Command.runWith(threadCommand, { version: "0.0.0" })([
+      "archive",
+      threadId,
+      "--json",
+      "--base-dir",
+      baseDir,
+    ]);
+    assert.deepStrictEqual(JSON.parse(String((yield* TestConsole.logLines).at(-1))), {
+      threadId,
+      archived: true,
+      sequence: 12,
+    });
+
+    yield* Command.runWith(threadCommand, { version: "0.0.0" })([
+      "unarchive",
+      threadId,
+      "--base-dir",
+      baseDir,
+    ]);
+    assert.strictEqual((yield* TestConsole.logLines).at(-1), "Unarchived.");
+
+    yield* Command.runWith(threadCommand, { version: "0.0.0" })([
+      "unarchive",
+      threadId,
+      "--json",
+      "--base-dir",
+      baseDir,
+    ]);
+    assert.deepStrictEqual(JSON.parse(String((yield* TestConsole.logLines).at(-1))), {
+      threadId,
+      archived: false,
+      sequence: 14,
+    });
+
+    assert.deepStrictEqual(calls, [
+      { tool: "t3_thread_organize", args: { threadId, action: "archive" } },
+      { tool: "t3_thread_organize", args: { threadId, action: "archive" } },
+      { tool: "t3_thread_organize", args: { threadId, action: "unarchive" } },
+      { tool: "t3_thread_organize", args: { threadId, action: "unarchive" } },
+    ]);
+  }).pipe(Effect.scoped, Effect.provide(cliTestLayer)),
+);
+
+it.effect("delete calls t3_thread_delete and formats text and json output", () =>
+  Effect.gen(function* () {
+    const baseDir = yield* makeRunningBaseDir("t3-thread-delete-");
+    const calls: Array<{ readonly tool: string; readonly args: Record<string, unknown> }> = [];
+    let sequence = 20;
+    using _session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
+      Effect.succeed({
+        call: (tool, args) => {
+          calls.push({ tool, args });
+          sequence += 1;
+          return Effect.succeed({ structuredContent: { sequence } });
+        },
+      }),
+    );
+
+    yield* Command.runWith(threadCommand, { version: "0.0.0" })([
+      "delete",
+      threadId,
+      "--base-dir",
+      baseDir,
+    ]);
+    assert.strictEqual((yield* TestConsole.logLines).at(-1), "Deleted.");
+
+    yield* Command.runWith(threadCommand, { version: "0.0.0" })([
+      "delete",
+      threadId,
+      "--json",
+      "--base-dir",
+      baseDir,
+    ]);
+    assert.deepStrictEqual(JSON.parse(String((yield* TestConsole.logLines).at(-1))), {
+      threadId,
+      deleted: true,
+      sequence: 22,
+    });
+
+    assert.deepStrictEqual(calls, [
+      { tool: "t3_thread_delete", args: { threadId } },
+      { tool: "t3_thread_delete", args: { threadId } },
+    ]);
+  }).pipe(Effect.scoped, Effect.provide(cliTestLayer)),
+);
+
+it.effect("archive, unarchive, and delete report server refusals cleanly", () =>
+  Effect.gen(function* () {
+    const baseDir = yield* makeRunningBaseDir("t3-thread-lifecycle-errors-");
+    for (const testCase of [
+      {
+        subcommand: "archive",
+        tool: "t3_thread_organize",
+        code: "orchestration_error",
+        message: "Thread thread-1 is already archived.",
+      },
+      {
+        subcommand: "unarchive",
+        tool: "t3_thread_organize",
+        code: "orchestration_error",
+        message: "Thread thread-1 is not archived.",
+      },
+      {
+        subcommand: "delete",
+        tool: "t3_thread_delete",
+        code: "invalid_request",
+        message: "Thread thread-1 is not archived. Archive it before deleting.",
+      },
+    ]) {
+      using _session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
+        Effect.succeed({
+          call: (tool) => {
+            assert.strictEqual(tool, testCase.tool);
+            return Effect.succeed({
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    _tag: "OrchestratorMcpFailure",
+                    code: testCase.code,
+                    message: testCase.message,
+                  }),
+                },
+              ],
+            });
+          },
+        }),
+      );
+      const before = (yield* TestConsole.errorLines).length;
+      const error = yield* Command.runWith(threadCommand, { version: "0.0.0" })([
+        testCase.subcommand,
+        threadId,
+        "--base-dir",
+        baseDir,
+      ]).pipe(Effect.flip);
+      assert.strictEqual(error._tag, "ThreadToolFailedError");
+      assert.strictEqual(error.message, testCase.message);
+      assert.deepStrictEqual((yield* TestConsole.errorLines).slice(before), [testCase.message]);
+    }
+  }).pipe(Effect.scoped, Effect.provide(cliTestLayer)),
+);
+
+it.effect("archive, unarchive, and delete reject blank thread ids before opening a session", () =>
+  Effect.gen(function* () {
+    const baseDir = yield* makeRunningBaseDir("t3-thread-lifecycle-blank-");
+    using session = vi
+      .spyOn(McpBridge, "mcpToolSession")
+      .mockReturnValue(Effect.die("no session should open"));
+
+    for (const subcommand of ["archive", "unarchive", "delete"] as const) {
+      const error = yield* Command.runWith(threadCommand, { version: "0.0.0" })([
+        subcommand,
+        "   ",
+        "--base-dir",
+        baseDir,
+      ]).pipe(Effect.flip);
+      assert.strictEqual(error._tag, "ThreadUsageError");
+    }
+    assert.strictEqual(session.mock.calls.length, 0);
+  }).pipe(Effect.scoped, Effect.provide(cliTestLayer)),
+);
+
+it.effect("thread --help and delete --help name archive, unarchive, delete, and guard rules", () =>
+  Effect.gen(function* () {
+    yield* Command.runWith(threadCommand, { version: "0.0.0" })(["--help"]);
+    const rootHelp = (yield* TestConsole.logLines).join("\n");
+    assert.include(rootHelp, "archive");
+    assert.include(rootHelp, "unarchive");
+    assert.include(rootHelp, "delete");
+
+    yield* Command.runWith(threadCommand, { version: "0.0.0" })(["delete", "--help"]);
+    const deleteHelp = (yield* TestConsole.logLines).join("\n");
+    assert.include(deleteHelp, "archived");
+    assert.include(deleteHelp, "active run");
+    assert.include(deleteHelp, "open pull request");
+    assert.include(deleteHelp, "worktree");
+  }).pipe(Effect.provide(Layer.mergeAll(cliTestLayer, Layer.fresh(TestConsole.layer)))),
+);

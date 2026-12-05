@@ -1,5 +1,6 @@
 import {
   NonNegativeInt,
+  OrchestrationV2DispatchCommandResult,
   OrchestratorMcpFailure,
   OrchestratorMcpThreadInterruptResult,
   OrchestratorMcpThreadListResult,
@@ -1268,13 +1269,101 @@ const threadInterruptCommand = Command.make("interrupt", {
   ),
 );
 
+const threadArchiveCommand = Command.make("archive", {
+  ...projectLocationFlags,
+  thread: threadArgument,
+  json: jsonFlag,
+}).pipe(
+  Command.withDescription("Archive a thread."),
+  Command.withHandler((flags) =>
+    Effect.gen(function* () {
+      const threadId = yield* decodeThreadId(flags.thread);
+      yield* withThreadTools(
+        flags,
+        Effect.fn("cli.thread.archive")(function* (tools) {
+          const result = yield* tools.call(
+            "t3_thread_organize",
+            { threadId, action: "archive" },
+            OrchestrationV2DispatchCommandResult,
+          );
+          if (flags.json) {
+            return yield* printJson({ threadId, archived: true, sequence: result.sequence });
+          }
+          yield* Console.log("Archived.");
+        }),
+      );
+    }).pipe(reportThreadErrors),
+  ),
+);
+
+const threadUnarchiveCommand = Command.make("unarchive", {
+  ...projectLocationFlags,
+  thread: threadArgument,
+  json: jsonFlag,
+}).pipe(
+  Command.withDescription("Unarchive an archived thread."),
+  Command.withHandler((flags) =>
+    Effect.gen(function* () {
+      const threadId = yield* decodeThreadId(flags.thread);
+      yield* withThreadTools(
+        flags,
+        Effect.fn("cli.thread.unarchive")(function* (tools) {
+          const result = yield* tools.call(
+            "t3_thread_organize",
+            { threadId, action: "unarchive" },
+            OrchestrationV2DispatchCommandResult,
+          );
+          if (flags.json) {
+            return yield* printJson({ threadId, archived: false, sequence: result.sequence });
+          }
+          yield* Console.log("Unarchived.");
+        }),
+      );
+    }).pipe(reportThreadErrors),
+  ),
+);
+
+const threadDeleteCommand = Command.make("delete", {
+  ...projectLocationFlags,
+  thread: threadArgument,
+  json: jsonFlag,
+}).pipe(
+  Command.withDescription(
+    "Delete an archived thread with no active run or linked open pull request. Leaves any git worktree untouched.",
+  ),
+  Command.withHandler((flags) =>
+    Effect.gen(function* () {
+      const threadId = yield* decodeThreadId(flags.thread);
+      yield* withThreadTools(
+        flags,
+        Effect.fn("cli.thread.delete")(function* (tools) {
+          const result = yield* tools.call(
+            "t3_thread_delete",
+            { threadId },
+            OrchestrationV2DispatchCommandResult,
+          );
+          if (flags.json) {
+            return yield* printJson({ threadId, deleted: true, sequence: result.sequence });
+          }
+          yield* Console.log("Deleted.");
+        }),
+      );
+    }).pipe(reportThreadErrors),
+  ),
+);
+
 export const threadCommand = Command.make("thread").pipe(
-  Command.withDescription("Start, message, interrupt, and read threads on the running server."),
+  Command.withDescription(
+    "Start, message, interrupt, archive, delete, and read threads on the running server.",
+  ),
   Command.withSubcommands([
     threadListCommand,
     threadStartCommand,
     threadSendCommand,
     threadShowCommand,
     threadInterruptCommand,
+    threadArchiveCommand,
+    threadUnarchiveCommand,
+    threadDeleteCommand,
   ]),
 );
