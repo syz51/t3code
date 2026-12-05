@@ -1109,7 +1109,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
               AND json_extract(parent.payload_json, '$.settledAt') IS NULL
           )
         `;
-      const candidates = yield* sql<{ readonly thread_id: string }>`
+      const referencedSourcesCte = sql`
           WITH RECURSIVE referenced_sources(thread_id) AS (
             SELECT json_extract(fork.payload_json, '$.forkedFrom.threadId')
             FROM orchestration_v2_projection_threads AS fork
@@ -1129,6 +1129,9 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
               ON fork.thread_id = referenced_sources.thread_id
             WHERE json_extract(fork.payload_json, '$.forkedFrom.type') = 'run'
           )
+        `;
+      const candidates = yield* sql<{ readonly thread_id: string }>`
+          ${referencedSourcesCte}
           SELECT thread.thread_id
           FROM orchestration_v2_projection_threads AS thread
           WHERE thread.deleted_at IS NULL
@@ -1148,9 +1151,11 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         yield* sql.withTransaction(
           Effect.gen(function* () {
             const expired = yield* sql<{ readonly thread_id: string }>`
+                ${referencedSourcesCte}
                 UPDATE orchestration_v2_projection_threads AS thread
                 SET
                   deleted_at = ${nowIso},
+                  updated_at = ${nowIso},
                   payload_json = json_set(
                     payload_json,
                     '$.deletedAt', ${nowIso},
@@ -1161,6 +1166,9 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
                   AND thread.updated_at < ${cutoffIso}
                   AND json_extract(thread.payload_json, '$.settledAt') IS NOT NULL
                   AND ${automatedThreadFilter}
+                  AND thread.thread_id NOT IN (
+                    SELECT thread_id FROM referenced_sources WHERE thread_id IS NOT NULL
+                  )
                   AND ${automatedThreadGuards}
                 RETURNING thread_id
               `;

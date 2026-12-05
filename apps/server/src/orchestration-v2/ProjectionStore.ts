@@ -2558,7 +2558,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     const TIMELINE_INDEX_CACHE_LIMIT = 8;
     const timelineIndexes = new Map<
       string,
-      { readonly sequence: number; readonly index: TimelineIndex }
+      { readonly stamp: string; readonly index: TimelineIndex }
     >();
 
     const apply: ProjectionStoreV2Shape["apply"] =
@@ -7539,32 +7539,55 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         ),
     );
 
-    // Every committed projection write appends a thread event, so the newest event across the
-    // index's threads identifies its snapshot; apply also drops entries for replayed writes. Call
-    // inside the read transaction. Without the index hint SQLite walks every newer V2 event.
-    const latestThreadEventSequence = (threadId: ThreadId, threadIds: ReadonlyArray<ThreadId>) =>
-      sql<{ sequence: number }>`SELECT COALESCE(MAX(sequence), 0) AS sequence
-        FROM orchestration_events INDEXED BY idx_orchestration_events_agent_stream_sequence
-        WHERE application_event_version = 2
-        AND aggregate_kind = 'thread' AND stream_id IN ${sql.in(threadIds)}`.pipe(
-        Effect.map((rows) => rows[0]?.sequence ?? 0),
+    // Every committed projection write appends a thread event, while maintenance pruning and
+    // automated expiration can delete turn items or soft-delete threads without adding one; apply
+    // also drops entries for replayed writes. Call inside the read transaction. Without the index
+    // hint SQLite walks every newer V2 event.
+    const latestThreadTimelineStamp = (threadId: ThreadId, threadIds: ReadonlyArray<ThreadId>) =>
+      sql<{
+        sequence: number;
+        item_count: number;
+        thread_count: number;
+        deleted_count: number;
+      }>`SELECT
+          COALESCE((
+            SELECT MAX(sequence)
+            FROM orchestration_events INDEXED BY idx_orchestration_events_agent_stream_sequence
+            WHERE application_event_version = 2
+              AND aggregate_kind = 'thread'
+              AND stream_id IN ${sql.in(threadIds)}
+          ), 0) AS sequence,
+          COALESCE((
+            SELECT SUM(item_count)
+            FROM orchestration_v2_projection_turn_item_counts
+            WHERE thread_id IN ${sql.in(threadIds)}
+          ), 0) AS item_count,
+          COUNT(*) AS thread_count,
+          COUNT(deleted_at) AS deleted_count
+        FROM orchestration_v2_projection_threads
+        WHERE thread_id IN ${sql.in(threadIds)}`.pipe(
+        Effect.map((rows) => {
+          const row = rows[0];
+          return `${row?.sequence ?? 0}:${row?.item_count ?? 0}:${row?.thread_count ?? 0}:${row?.deleted_count ?? 0}`;
+        }),
         Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })),
       );
     const readSnapshotTimelineIndex = Effect.fn("ProjectionStore.readSnapshotTimelineIndex")(
       function* (threadId: ThreadId, includeAttempts: boolean) {
         const key = `${includeAttempts ? "work" : "plain"}:${threadId}`;
         const cached = timelineIndexes.get(key);
-        const index =
+        const reusable =
           cached !== undefined &&
-          (yield* latestThreadEventSequence(threadId, cached.index.threadIds)) === cached.sequence
-            ? cached.index
-            : yield* readTimelineIndex(threadId, new Set(), includeAttempts);
-        const sequence =
-          index === cached?.index
-            ? cached.sequence
-            : yield* latestThreadEventSequence(threadId, index.threadIds);
+          (yield* latestThreadTimelineStamp(threadId, cached.index.threadIds)) === cached.stamp;
+        if (!reusable && cached !== undefined) timelineIndexes.delete(key);
+        const index = reusable
+          ? cached.index
+          : yield* readTimelineIndex(threadId, new Set(), includeAttempts);
+        const stamp = reusable
+          ? cached.stamp
+          : yield* latestThreadTimelineStamp(threadId, index.threadIds);
         timelineIndexes.delete(key);
-        timelineIndexes.set(key, { sequence, index });
+        timelineIndexes.set(key, { stamp, index });
         const oldest = timelineIndexes.keys().next();
         if (timelineIndexes.size > TIMELINE_INDEX_CACHE_LIMIT && oldest.done !== true)
           timelineIndexes.delete(oldest.value);
@@ -7661,14 +7684,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     ) {
       // A read that only the full index can answer left it cached, and it answers faster than
       // a window. The key is the one `readSnapshotTimelineIndex` uses.
-      const cached = timelineIndexes.get(
-        `${includePersistentOutput ? "work" : "plain"}:${threadId}`,
-      );
-      if (
-        cached !== undefined &&
-        (yield* latestThreadEventSequence(threadId, cached.index.threadIds)) === cached.sequence
-      )
-        return null;
+      const key = `${includePersistentOutput ? "work" : "plain"}:${threadId}`;
+      const cached = timelineIndexes.get(key);
+      if (cached !== undefined) {
+        if ((yield* latestThreadTimelineStamp(threadId, cached.index.threadIds)) === cached.stamp)
+          return null;
+        timelineIndexes.delete(key);
+      }
       // Checked in SQL, so a fork loads no runs and no thread here before the full index does.
       const ownRowsOnly = yield* sql`
         SELECT 1 FROM orchestration_v2_projection_threads

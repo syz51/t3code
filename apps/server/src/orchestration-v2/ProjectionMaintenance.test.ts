@@ -40,6 +40,7 @@ import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { encodeThreadHistoryCursor } from "./threadHistoryPaging.ts";
 import * as WireProjection from "./WireProjection.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 
@@ -1775,11 +1776,23 @@ it.effect(
       for (const purgedId of [subagentExpiredId, mcpExpiredId]) {
         assert.equal(yield* contentRowCount(purgedId), 0);
         assert.equal(yield* searchMatches(`secret in ${purgedId}`), 0);
-        const row = yield* sql<{ readonly deleted_at: string | null; readonly title: string }>`
-        SELECT deleted_at, title FROM orchestration_v2_projection_threads
+        const row = yield* sql<{
+          readonly deleted_at: string | null;
+          readonly updated_at: string;
+          readonly payload_updated_at: string | null;
+          readonly title: string;
+        }>`
+        SELECT
+          deleted_at,
+          updated_at,
+          json_extract(payload_json, '$.updatedAt') AS payload_updated_at,
+          title
+        FROM orchestration_v2_projection_threads
         WHERE thread_id = ${purgedId}
       `;
         assert.isNotNull(row[0]?.deleted_at ?? null);
+        assert.equal(row[0]?.updated_at, row[0]?.deleted_at);
+        assert.equal(row[0]?.updated_at, row[0]?.payload_updated_at);
         assert.equal(row[0]?.title, ProjectionMaintenance.DELETED_THREAD_TITLE);
       }
 
@@ -1809,5 +1822,423 @@ it.effect(
       // Second pass is idempotent.
       const second = yield* maintenance.pruneEventStore();
       assert.equal(second.purgedRowCount, 0);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "rechecks referenced_sources inside expireAgedAutomatedThreads so a concurrent run-fork blocks expiration",
+  () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const sql = yield* SqlClient.SqlClient;
+      const createdAt = yield* DateTime.now;
+
+      const sourceId = ThreadId.make("mcp:race-fork-source");
+      const forkId = ThreadId.make("thread:race-fork-child");
+      const sourceThread: OrchestrationV2AppThread = {
+        ...makeThread(sourceId, createdAt),
+        settledOverride: "settled",
+        settledAt: createdAt,
+      };
+      yield* writeThread(sourceThread, createdAt);
+      yield* TestClock.adjust("15 days");
+
+      let candidateScanSeen = false;
+      let forkCreated = false;
+      const observeCandidateScan: Statement.Transformer = (statement) => {
+        const [query] = statement.compile();
+        if (
+          query.includes("WITH RECURSIVE referenced_sources") &&
+          query.includes("SELECT thread.thread_id")
+        ) {
+          candidateScanSeen = true;
+        }
+        return Effect.succeed(statement);
+      };
+
+      const insertForkBetweenScanAndUpdate = Effect.gen(function* () {
+        if (!candidateScanSeen || forkCreated) return;
+        forkCreated = true;
+        const forkNow = yield* DateTime.now;
+        yield* sink.write({
+          events: [
+            {
+              ...threadCreated(
+                {
+                  ...makeThread(forkId, forkNow),
+                  forkedFrom: {
+                    type: "run",
+                    threadId: sourceId,
+                    runId: RunId.make("run:race-fork"),
+                  },
+                },
+                forkNow,
+              ),
+              id: EventId.make("e:race-fork:create"),
+            },
+          ],
+        });
+      });
+
+      yield* maintenance
+        .pruneEventStore(insertForkBetweenScanAndUpdate.pipe(Effect.orDie))
+        .pipe(Effect.provideService(Statement.CurrentTransformer, observeCandidateScan));
+
+      assert.isTrue(candidateScanSeen);
+      assert.isTrue(forkCreated);
+      const row = yield* sql<{ readonly deleted_at: string | null }>`
+        SELECT deleted_at FROM orchestration_v2_projection_threads
+        WHERE thread_id = ${sourceId}
+      `;
+      assert.isNull(row[0]?.deleted_at ?? null);
+      assert.isAbove(yield* contentRowCount(sourceId), 0);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "invalidates cached timeline indexes for getTimelinePage and getThreadHistoryPage across pruneEventStore()",
+  () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const createdAt = yield* DateTime.now;
+
+      const sourceId = ThreadId.make("thread:cache-source");
+      const forkId = ThreadId.make("thread:cache-fork");
+      const expiredId = ThreadId.make("mcp:cache-expired");
+      const sourceRunId = RunId.make("run:cache-source");
+      const forkRunId = RunId.make("run:cache-fork");
+      const expiredRunId = RunId.make("run:cache-expired");
+
+      const makeRunEvent = (threadId: ThreadId, runId: RunId, eventId: string) =>
+        ({
+          id: EventId.make(eventId),
+          type: "run.updated",
+          threadId,
+          runId,
+          driver: providerDriver,
+          occurredAt: createdAt,
+          payload: {
+            id: runId,
+            threadId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`msg:${runId}:user`),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "completed",
+            requestedAt: createdAt,
+            startedAt: createdAt,
+            completedAt: createdAt,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        }) satisfies OrchestrationV2DomainEvent;
+
+      const makeUserItem = (
+        threadId: ThreadId,
+        runId: RunId,
+        id: string,
+        ordinal: number,
+        text: string,
+      ) =>
+        ({
+          id: EventId.make(`e:cache:${id}`),
+          type: "turn-item.updated",
+          threadId,
+          runId,
+          occurredAt: createdAt,
+          payload: {
+            id: TurnItemId.make(id),
+            threadId,
+            runId,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal,
+            status: "completed",
+            title: "user",
+            startedAt: createdAt,
+            completedAt: createdAt,
+            updatedAt: createdAt,
+            type: "user_message",
+            messageId: MessageId.make(`msg:${id}`),
+            text,
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+            inputIntent: "turn_start",
+          },
+        }) satisfies OrchestrationV2DomainEvent;
+
+      const makeAssistantItem = (
+        threadId: ThreadId,
+        runId: RunId,
+        id: string,
+        ordinal: number,
+        text: string,
+      ) =>
+        ({
+          id: EventId.make(`e:cache:${id}`),
+          type: "turn-item.updated",
+          threadId,
+          runId,
+          occurredAt: createdAt,
+          payload: {
+            id: TurnItemId.make(id),
+            threadId,
+            runId,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal,
+            status: "completed",
+            title: "assistant",
+            startedAt: createdAt,
+            completedAt: createdAt,
+            updatedAt: createdAt,
+            type: "assistant_message",
+            messageId: MessageId.make(`msg:${id}`),
+            text,
+            streaming: false,
+          },
+        }) satisfies OrchestrationV2DomainEvent;
+
+      const sourceThread: OrchestrationV2AppThread = {
+        ...makeThread(sourceId, createdAt),
+        settledOverride: "settled",
+        settledAt: createdAt,
+      };
+      const forkThread: OrchestrationV2AppThread = {
+        ...makeThread(forkId, createdAt),
+        lineage: {
+          rootThreadId: sourceId,
+          parentThreadId: sourceId,
+          relationshipToParent: "fork",
+        },
+        forkedFrom: {
+          type: "run",
+          threadId: sourceId,
+          runId: sourceRunId,
+        },
+      };
+      const expiredThread: OrchestrationV2AppThread = {
+        ...makeThread(expiredId, createdAt),
+        settledOverride: "settled",
+        settledAt: createdAt,
+      };
+
+      yield* sink.write({
+        events: [
+          { ...threadCreated(sourceThread, createdAt), id: EventId.make("e:cache:source") },
+          makeRunEvent(sourceId, sourceRunId, "e:cache:source:run"),
+          makeUserItem(sourceId, sourceRunId, "turn-item:cache-source-user", 1, "hello source"),
+          {
+            id: EventId.make("e:cache:source:reasoning"),
+            type: "turn-item.updated",
+            threadId: sourceId,
+            runId: sourceRunId,
+            occurredAt: createdAt,
+            payload: {
+              id: TurnItemId.make("turn-item:cache-source-reasoning"),
+              threadId: sourceId,
+              runId: sourceRunId,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 2,
+              status: "completed",
+              title: "thinking",
+              startedAt: createdAt,
+              completedAt: createdAt,
+              updatedAt: createdAt,
+              type: "reasoning",
+              text: "internal reasoning",
+              streaming: false,
+            },
+          },
+          makeAssistantItem(
+            sourceId,
+            sourceRunId,
+            "turn-item:cache-source-assistant",
+            3,
+            "done source",
+          ),
+          { ...threadCreated(forkThread, createdAt), id: EventId.make("e:cache:fork") },
+          makeRunEvent(forkId, forkRunId, "e:cache:fork:run"),
+          makeUserItem(forkId, forkRunId, "turn-item:cache-fork-user", 1, "hello fork"),
+          makeAssistantItem(forkId, forkRunId, "turn-item:cache-fork-assistant", 2, "done fork"),
+          { ...threadCreated(expiredThread, createdAt), id: EventId.make("e:cache:expired") },
+          makeRunEvent(expiredId, expiredRunId, "e:cache:expired:run"),
+          makeUserItem(expiredId, expiredRunId, "turn-item:cache-expired-user", 1, "hello worker"),
+          makeAssistantItem(
+            expiredId,
+            expiredRunId,
+            "turn-item:cache-expired-assistant",
+            2,
+            "done worker",
+          ),
+        ],
+      });
+
+      yield* TestClock.adjust("15 days");
+
+      const cursorAfter = (threadId: ThreadId, position: number) =>
+        encodeThreadHistoryCursor({
+          snapshotSequence: 0,
+          sourceThreadId: threadId,
+          sourceItemId: "absent",
+          position,
+        });
+
+      // Warm both plain and work timelineIndexes caches across source, live run-fork, and aged automated thread.
+      const forkTimelineBefore = yield* projections.getTimelinePage(forkId, {
+        view: "activity",
+        limit: 20,
+      });
+      assert.isTrue(
+        forkTimelineBefore.items.some(
+          (row) => row.sourceItemId === "turn-item:cache-source-reasoning",
+        ),
+      );
+      yield* projections.getThreadHistoryPage(
+        forkId,
+        cursorAfter(forkId, 20),
+        undefined,
+        false,
+        "deferred",
+      );
+      const sourceJumpBefore = yield* projections.getThreadHistoryPage(
+        sourceId,
+        cursorAfter(sourceId, 10),
+        "turn-item:cache-source-user",
+      );
+      assert.isTrue(
+        sourceJumpBefore.items.some(
+          (row) => row.sourceItemId === "turn-item:cache-source-reasoning",
+        ),
+      );
+      yield* projections.getThreadHistoryPage(
+        sourceId,
+        cursorAfter(sourceId, 10),
+        "turn-item:cache-source-user",
+        false,
+        "deferred",
+      );
+      yield* projections.getThreadHistoryPage(
+        expiredId,
+        cursorAfter(expiredId, 10),
+        "turn-item:cache-expired-user",
+      );
+      yield* projections.getThreadHistoryPage(
+        expiredId,
+        cursorAfter(expiredId, 10),
+        "turn-item:cache-expired-user",
+        false,
+        "deferred",
+      );
+      const expiredTimelineBefore = yield* projections.getTimelinePage(expiredId, {
+        view: "activity",
+        limit: 20,
+      });
+      assert.equal(expiredTimelineBefore.totalItems, 2);
+
+      // Prune deletes source reasoning items and expires/purges expiredId without advancing MAX(sequence).
+      const pass = yield* maintenance.pruneEventStore();
+      assert.isAbove(pass.purgedRowCount, 0);
+
+      // Cached fork reads rebuild cleanly without the pruned reasoning row.
+      const forkTimelineAfter = yield* projections.getTimelinePage(forkId, {
+        view: "activity",
+        limit: 20,
+      });
+      assert.isFalse(
+        forkTimelineAfter.items.some(
+          (row) => row.sourceItemId === "turn-item:cache-source-reasoning",
+        ),
+      );
+      assert.isTrue(
+        forkTimelineAfter.items.some((row) => row.sourceItemId === "turn-item:cache-source-user"),
+      );
+      assert.isTrue(
+        forkTimelineAfter.items.some(
+          (row) => row.sourceItemId === "turn-item:cache-fork-assistant",
+        ),
+      );
+      const forkHistoryAfter = yield* projections.getThreadHistoryPage(
+        forkId,
+        cursorAfter(forkId, 20),
+        undefined,
+        false,
+        "deferred",
+      );
+      assert.isFalse(
+        forkHistoryAfter.items.some(
+          (row) => row.sourceItemId === "turn-item:cache-source-reasoning",
+        ),
+      );
+
+      // Cached source reads rebuild cleanly in both plain and deferred modes.
+      const sourceTimelineAfter = yield* projections.getTimelinePage(sourceId, {
+        view: "activity",
+        limit: 20,
+      });
+      assert.equal(sourceTimelineAfter.totalItems, 2);
+      assert.isFalse(
+        sourceTimelineAfter.items.some(
+          (row) => row.sourceItemId === "turn-item:cache-source-reasoning",
+        ),
+      );
+      const sourceHistoryAfter = yield* projections.getThreadHistoryPage(
+        sourceId,
+        cursorAfter(sourceId, 10),
+        "turn-item:cache-source-user",
+        false,
+        "deferred",
+      );
+      assert.isFalse(
+        sourceHistoryAfter.items.some(
+          (row) => row.sourceItemId === "turn-item:cache-source-reasoning",
+        ),
+      );
+
+      // Cached expired automated thread reports empty timeline and ThreadNotFound for history pages (never ProjectionStoreReadError).
+      const expiredAttachmentTimelineAfter = yield* projections.getTimelinePage(expiredId, {
+        view: "activity",
+        limit: 20,
+        attachmentId: "absent",
+      });
+      assert.equal(expiredAttachmentTimelineAfter.totalItems, 0);
+      assert.deepEqual(expiredAttachmentTimelineAfter.items, []);
+      const expiredTimelineAfter = yield* projections.getTimelinePage(expiredId, {
+        view: "activity",
+        limit: 20,
+      });
+      assert.equal(expiredTimelineAfter.totalItems, 0);
+      assert.deepEqual(expiredTimelineAfter.items, []);
+      const expiredDeferredError = yield* projections
+        .getThreadHistoryPage(
+          expiredId,
+          cursorAfter(expiredId, 10),
+          "turn-item:cache-expired-user",
+          false,
+          "deferred",
+        )
+        .pipe(Effect.flip);
+      assert.equal(expiredDeferredError._tag, "ProjectionStoreThreadNotFoundError");
+      const expiredHistoryError = yield* projections
+        .getThreadHistoryPage(expiredId, cursorAfter(expiredId, 10))
+        .pipe(Effect.flip);
+      assert.equal(expiredHistoryError._tag, "ProjectionStoreThreadNotFoundError");
     }).pipe(Effect.provide(layerTest)),
 );
