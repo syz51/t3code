@@ -1093,6 +1093,21 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
               AND pt.status = 'active'
           )
           AND NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_provider_sessions AS ps
+            WHERE ps.thread_id = thread.thread_id
+              AND ps.status <> 'stopped'
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM scheduled_tasks AS sched
+            WHERE sched.thread_id = thread.thread_id
+               OR sched.pending_outcome_thread_id = thread.thread_id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_subagents AS owned_task
+            WHERE owned_task.thread_id = thread.thread_id
+              AND owned_task.status IN ('idle', 'pending', 'running', 'waiting')
+          )
+          AND NOT EXISTS (
             SELECT 1 FROM orchestration_v2_projection_subagents AS task
             JOIN orchestration_v2_projection_threads AS parent ON parent.thread_id = task.thread_id
             WHERE task.child_thread_id = thread.thread_id
@@ -1109,7 +1124,34 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
               AND json_extract(parent.payload_json, '$.settledAt') IS NULL
           )
         `;
-      const referencedSourcesCte = sql`
+      // Checked only for matched >=14d candidates so idle passes never scan messages or turn items.
+      const attachmentGuards = sql`
+          NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_messages AS msg
+            WHERE msg.thread_id = thread.thread_id
+              AND json_array_length(msg.payload_json, '$.attachments') > 0
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_turn_items AS item
+            WHERE item.thread_id = thread.thread_id
+              AND (
+                (item.type = 'user_message'
+                  AND json_array_length(item.payload_json, '$.attachments') > 0)
+                OR (item.type = 'user_input_request'
+                  AND json_type(item.payload_json, '$.questionAnswer.attachmentsByQuestionId') = 'object'
+                  AND EXISTS (
+                    SELECT 1
+                    FROM json_each(item.payload_json, '$.questionAnswer.attachmentsByQuestionId') AS q
+                    WHERE json_array_length(q.value) > 0
+                  ))
+                OR (item.type = 'dynamic_tool'
+                  AND (item.payload_json LIKE '%htmlRender%'
+                    OR item.payload_json LIKE ${`%${MCP_APP_OUTPUT_KEY}%`}
+                    OR item.payload_json LIKE '%preview_recording_stop%'))
+              )
+          )
+        `;
+      const protectedThreadsCte = sql`
           WITH RECURSIVE referenced_sources(thread_id) AS (
             SELECT json_extract(fork.payload_json, '$.forkedFrom.threadId')
             FROM orchestration_v2_projection_threads AS fork
@@ -1128,10 +1170,16 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             JOIN orchestration_v2_projection_threads AS fork
               ON fork.thread_id = referenced_sources.thread_id
             WHERE json_extract(fork.payload_json, '$.forkedFrom.type') = 'run'
+          ),
+          live_parents(thread_id) AS (
+            SELECT DISTINCT json_extract(child.payload_json, '$.lineage.parentThreadId')
+            FROM orchestration_v2_projection_threads AS child
+            WHERE child.deleted_at IS NULL
+              AND json_extract(child.payload_json, '$.lineage.parentThreadId') IS NOT NULL
           )
         `;
       const candidates = yield* sql<{ readonly thread_id: string }>`
-          ${referencedSourcesCte}
+          ${protectedThreadsCte}
           SELECT thread.thread_id
           FROM orchestration_v2_projection_threads AS thread
           WHERE thread.deleted_at IS NULL
@@ -1140,6 +1188,9 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             AND ${automatedThreadFilter}
             AND thread.thread_id NOT IN (
               SELECT thread_id FROM referenced_sources WHERE thread_id IS NOT NULL
+            )
+            AND thread.thread_id NOT IN (
+              SELECT thread_id FROM live_parents WHERE thread_id IS NOT NULL
             )
             AND ${automatedThreadGuards}
           ORDER BY thread.updated_at ASC, thread.thread_id ASC
@@ -1151,7 +1202,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         yield* sql.withTransaction(
           Effect.gen(function* () {
             const expired = yield* sql<{ readonly thread_id: string }>`
-                ${referencedSourcesCte}
+                ${protectedThreadsCte}
                 UPDATE orchestration_v2_projection_threads AS thread
                 SET
                   deleted_at = ${nowIso},
@@ -1169,7 +1220,11 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
                   AND thread.thread_id NOT IN (
                     SELECT thread_id FROM referenced_sources WHERE thread_id IS NOT NULL
                   )
+                  AND thread.thread_id NOT IN (
+                    SELECT thread_id FROM live_parents WHERE thread_id IS NOT NULL
+                  )
                   AND ${automatedThreadGuards}
+                  AND ${attachmentGuards}
                 RETURNING thread_id
               `;
             if (expired.length === 0) return;

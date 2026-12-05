@@ -3547,6 +3547,26 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           ),
       );
 
+    // Settled leaf nodes on single-attempt runs may be pruned; fall back to that sole attempt so
+    // deferred work grouping stays identical across pruned and retained nodes in the same run.
+    const resolveTurnItemAttemptId = sql`(
+      SELECT candidate.attempt_id FROM orchestration_v2_projection_run_attempts AS candidate
+      WHERE candidate.run_id = item.run_id
+        AND (
+          candidate.root_node_id = COALESCE(node.root_node_id, item.node_id)
+          OR (
+            item.node_id IS NOT NULL
+            AND node.node_id IS NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_run_attempts AS other
+              WHERE other.run_id = item.run_id
+                AND other.attempt_id <> candidate.attempt_id
+            )
+          )
+        )
+      ORDER BY candidate.attempt_ordinal DESC LIMIT 1
+    )`;
+
     // Share selection so counting discarded ancestry preserves payload-read positions.
     const retainedWindowRows = Effect.fn("ProjectionStore.retainedWindowRows")(function* (
       threadId: ThreadId,
@@ -3564,11 +3584,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   LEFT JOIN orchestration_v2_projection_nodes AS node
                     ON ${window.deferWork ? 1 : 0} = 1 AND node.node_id = item.node_id
                   LEFT JOIN orchestration_v2_projection_run_attempts AS attempt
-                    ON ${window.deferWork ? 1 : 0} = 1 AND attempt.attempt_id = (
-                      SELECT attempt_id FROM orchestration_v2_projection_run_attempts
-                      WHERE run_id = item.run_id AND root_node_id = COALESCE(node.root_node_id, item.node_id)
-                      ORDER BY attempt_ordinal DESC LIMIT 1
-                    )
+                    ON ${window.deferWork ? 1 : 0} = 1 AND attempt.attempt_id = ${resolveTurnItemAttemptId}
                   WHERE item.thread_id = ${threadId}
                     AND item.ordinal <= COALESCE(
                       (
@@ -7432,11 +7448,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         ${
           includeAttempts
             ? sql`LEFT JOIN orchestration_v2_projection_nodes AS node ON node.node_id = item.node_id
-        LEFT JOIN orchestration_v2_projection_run_attempts AS attempt ON attempt.attempt_id = (
-          SELECT attempt_id FROM orchestration_v2_projection_run_attempts
-          WHERE run_id = item.run_id AND root_node_id = COALESCE(node.root_node_id, item.node_id)
-          ORDER BY attempt_ordinal DESC LIMIT 1
-        )`
+        LEFT JOIN orchestration_v2_projection_run_attempts AS attempt
+          ON attempt.attempt_id = ${resolveTurnItemAttemptId}`
             : sql``
         }
         WHERE item.thread_id = ${threadId}
@@ -7639,11 +7652,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         ${
           includePersistentOutput
             ? sql`LEFT JOIN orchestration_v2_projection_nodes AS node ON node.node_id = item.node_id
-        LEFT JOIN orchestration_v2_projection_run_attempts AS attempt ON attempt.attempt_id = (
-          SELECT attempt_id FROM orchestration_v2_projection_run_attempts
-          WHERE run_id = item.run_id AND root_node_id = COALESCE(node.root_node_id, item.node_id)
-          ORDER BY attempt_ordinal DESC LIMIT 1
-        )`
+        LEFT JOIN orchestration_v2_projection_run_attempts AS attempt
+          ON attempt.attempt_id = ${resolveTurnItemAttemptId}`
             : sql``
         }
         WHERE item.thread_id = ${threadId} ${where}

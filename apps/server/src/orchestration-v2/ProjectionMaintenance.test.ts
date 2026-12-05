@@ -7,6 +7,7 @@ import {
   CommandId,
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2ThreadHistoryPage,
   type OrchestrationV2TurnItem,
   ProjectId,
   ProviderDriverKind,
@@ -2240,5 +2241,395 @@ it.effect(
         .getThreadHistoryPage(expiredId, cursorAfter(expiredId, 10))
         .pipe(Effect.flip);
       assert.equal(expiredHistoryError._tag, "ProjectionStoreThreadNotFoundError");
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "preserves unified deferred work grouping after pruning settled leaf nodes on a single-attempt run",
+  () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const sql = yield* SqlClient.SqlClient;
+      const createdAt = yield* DateTime.now;
+
+      const threadId = ThreadId.make("thread:deferred-work-leaf-prune");
+      const runId = RunId.make("run:deferred-work");
+      const rootNodeId = NodeId.make("node:deferred-work-root");
+      const keptToolNodeId = NodeId.make("node:deferred-work-kept-tool");
+      const attemptId = RunAttemptId.make("att:deferred-work-1");
+      const totalWorkItems = 152;
+      const keptIndex = 75;
+
+      const settledThread: OrchestrationV2AppThread = {
+        ...makeThread(threadId, createdAt),
+        settledOverride: "settled",
+        settledAt: createdAt,
+      };
+
+      const events: Array<OrchestrationV2DomainEvent> = [
+        { ...threadCreated(settledThread, createdAt), id: EventId.make("e:dw:thread") },
+        {
+          id: EventId.make("e:dw:run"),
+          type: "run.updated",
+          threadId,
+          runId,
+          driver: providerDriver,
+          occurredAt: createdAt,
+          payload: {
+            id: runId,
+            threadId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("msg:dw:user"),
+            rootNodeId,
+            activeAttemptId: attemptId,
+            status: "completed",
+            requestedAt: createdAt,
+            startedAt: createdAt,
+            completedAt: createdAt,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        },
+        makeNodeEvent({
+          id: rootNodeId,
+          threadId,
+          runId,
+          rootNodeId,
+          parentNodeId: null,
+          kind: "root_turn",
+          status: "completed",
+          now: createdAt,
+        }),
+        {
+          id: EventId.make("e:dw:attempt"),
+          type: "run-attempt.updated",
+          threadId,
+          runId,
+          nodeId: rootNodeId,
+          providerInstanceId,
+          occurredAt: createdAt,
+          payload: {
+            id: attemptId,
+            runId,
+            attemptOrdinal: 1,
+            rootNodeId,
+            providerInstanceId,
+            providerThreadId: ProviderThreadId.make("pt:deferred-work"),
+            providerTurnId: null,
+            reason: "initial",
+            status: "completed",
+            startedAt: createdAt,
+            completedAt: createdAt,
+          },
+        },
+        {
+          id: EventId.make("e:dw:user"),
+          type: "turn-item.updated",
+          threadId,
+          runId,
+          occurredAt: createdAt,
+          payload: {
+            id: TurnItemId.make("turn-item:dw:user"),
+            threadId,
+            runId,
+            nodeId: rootNodeId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 0,
+            status: "completed",
+            title: "user",
+            startedAt: createdAt,
+            completedAt: createdAt,
+            updatedAt: createdAt,
+            type: "user_message",
+            messageId: MessageId.make("msg:dw:user"),
+            text: "run commands",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+            inputIntent: "turn_start",
+          },
+        },
+      ];
+
+      for (let i = 0; i < totalWorkItems; i += 1) {
+        const nodeId = i === keptIndex ? keptToolNodeId : NodeId.make(`node:dw:leaf:${i}`);
+        events.push(
+          makeNodeEvent({
+            id: nodeId,
+            threadId,
+            runId,
+            rootNodeId,
+            parentNodeId: rootNodeId,
+            kind: "tool_call",
+            status: "completed",
+            now: createdAt,
+          }),
+          {
+            id: EventId.make(`e:dw:item:${i}`),
+            type: "turn-item.updated",
+            threadId,
+            runId,
+            occurredAt: createdAt,
+            payload: {
+              id: TurnItemId.make(`turn-item:dw:cmd:${i}`),
+              threadId,
+              runId,
+              nodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: i + 1,
+              status: "completed",
+              title: `cmd ${i}`,
+              startedAt: createdAt,
+              completedAt: createdAt,
+              updatedAt: createdAt,
+              type: "command_execution",
+              input: `echo ${i}`,
+              output: `${i}`,
+            },
+          },
+        );
+      }
+      // Retain keptToolNodeId via an approval_request child node so this single-attempt run mixes
+      // pruned leaf tool_call nodes with a retained tool_call node.
+      events.push(
+        makeNodeEvent({
+          id: "node:dw:approval",
+          threadId,
+          runId,
+          rootNodeId,
+          parentNodeId: keptToolNodeId,
+          kind: "approval_request",
+          status: "completed",
+          now: createdAt,
+        }),
+        {
+          id: EventId.make("e:dw:assistant"),
+          type: "turn-item.updated",
+          threadId,
+          runId,
+          occurredAt: createdAt,
+          payload: {
+            id: TurnItemId.make("turn-item:dw:assistant"),
+            threadId,
+            runId,
+            nodeId: rootNodeId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: totalWorkItems + 1,
+            status: "completed",
+            title: "assistant",
+            startedAt: createdAt,
+            completedAt: createdAt,
+            updatedAt: createdAt,
+            type: "assistant_message",
+            messageId: MessageId.make("msg:dw:assistant"),
+            text: "all done",
+            streaming: false,
+          },
+        },
+      );
+
+      yield* sink.write({ events });
+      yield* TestClock.adjust("8 days");
+
+      const pass = yield* maintenance.pruneEventStore();
+      assert.equal(pass.purgedRowCount, totalWorkItems - 1);
+
+      const remainingNodes = yield* sql<{ readonly node_id: string }>`
+        SELECT node_id FROM orchestration_v2_projection_nodes
+        WHERE thread_id = ${threadId} ORDER BY node_id ASC
+      `;
+      assert.deepEqual(
+        remainingNodes.map((row) => row.node_id),
+        [keptToolNodeId, rootNodeId, "node:dw:approval"],
+      );
+
+      const window = yield* projections.getThreadSnapshotWindow(threadId, {
+        rowLimit: 50,
+        userTurnLimit: 10,
+        deferWork: true,
+      });
+      const deferredItems = window.projection.turnItems.filter(
+        (item) => item.deferredWork !== undefined,
+      );
+      assert.equal(deferredItems.length, 1);
+      assert.equal(deferredItems[0]?.deferredWork?.itemCount, totalWorkItems);
+      assert.isUndefined(
+        window.projection.turnItems.find((item) => item.id === `turn-item:dw:cmd:${keptIndex}`),
+      );
+
+      const anchor = deferredItems[0]!;
+      const expandedIds: Array<string> = [];
+      let workCursor: string | null = encodeThreadHistoryCursor({
+        snapshotSequence: window.snapshotSequence,
+        sourceThreadId: threadId,
+        sourceItemId: "turn-item:dw:assistant",
+        position: totalWorkItems + 1,
+        ordinal: totalWorkItems + 1,
+      });
+      while (workCursor !== null) {
+        const page: OrchestrationV2ThreadHistoryPage = yield* projections.getThreadHistoryPage(
+          threadId,
+          workCursor,
+          anchor.id,
+          false,
+          "work",
+        );
+        expandedIds.push(...page.items.map((row) => String(row.sourceItemId)));
+        workCursor = page.hasMoreHistory ? page.nextCursor : null;
+      }
+      assert.equal(new Set(expandedIds).size, totalWorkItems);
+      assert.isTrue(expandedIds.includes(`turn-item:dw:cmd:${keptIndex}`));
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "protects aged automated threads with live children, active owned subagents, scheduled tasks, non-stopped sessions, or disk attachments",
+  () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const sql = yield* SqlClient.SqlClient;
+      const createdAt = yield* DateTime.now;
+      const createdIso = DateTime.formatIso(createdAt);
+
+      const settledAuto = (id: ThreadId) =>
+        ({
+          ...makeThread(id, createdAt),
+          settledOverride: "settled",
+          settledAt: createdAt,
+        }) satisfies OrchestrationV2AppThread;
+
+      const withLiveChildId = ThreadId.make("mcp:with-live-child");
+      const liveChildSideChatId = ThreadId.make("thread:child-side-chat");
+      const withActiveSubagentId = ThreadId.make("mcp:with-active-subagent");
+      const withScheduledTaskId = ThreadId.make("mcp:with-scheduled-task");
+      const withLiveSessionId = ThreadId.make("mcp:with-live-session");
+      const withAttachmentId = ThreadId.make("mcp:with-attachment");
+      const eligibleId = ThreadId.make("mcp:eligible-for-guard-test");
+
+      for (const id of [
+        withLiveChildId,
+        withActiveSubagentId,
+        withScheduledTaskId,
+        withLiveSessionId,
+        withAttachmentId,
+        eligibleId,
+      ]) {
+        yield* writeThread(settledAuto(id), createdAt);
+      }
+
+      // Live side chat owned by withLiveChildId.
+      yield* writeThread(
+        {
+          ...settledAuto(liveChildSideChatId),
+          lineage: {
+            rootThreadId: withLiveChildId,
+            parentThreadId: withLiveChildId,
+            relationshipToParent: "fork",
+            sideChat: true,
+          },
+        },
+        createdAt,
+      );
+
+      // Non-terminal owned subagent task on withActiveSubagentId.
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("e:guard:owned-subagent"),
+            type: "subagent.updated",
+            threadId: withActiveSubagentId,
+            occurredAt: createdAt,
+            payload: {
+              id: NodeId.make("node:guard:owned-subagent"),
+              threadId: withActiveSubagentId,
+              runId: null,
+              parentNodeId: NodeId.make("node:guard:root"),
+              origin: "app_owned",
+              createdBy: "agent",
+              driver: providerDriver,
+              providerInstanceId,
+              providerThreadId: null,
+              childThreadId: null,
+              nativeTaskRef: null,
+              prompt: "still running",
+              title: "Active child",
+              model: null,
+              status: "running",
+              result: null,
+              startedAt: createdAt,
+              completedAt: null,
+              updatedAt: createdAt,
+            },
+          },
+        ],
+      });
+
+      // Scheduled task bound to withScheduledTaskId.
+      yield* sql`
+        INSERT INTO scheduled_tasks (
+          task_id, title, prompt, enabled, schedule_json, project_id, thread_id,
+          workspace_strategy_json, model_selection_json, runtime_mode, interaction_mode,
+          created_by, creation_source, created_at, updated_at, last_run_status, run_count, thread_mode
+        ) VALUES (
+          'sched:guard-1', 'Reuse automated thread', 'ping', 1, '{}', 'project:sched',
+          ${withScheduledTaskId}, '{}', '{}', 'full-access', 'default', 'user', 'web',
+          ${createdIso}, ${createdIso}, 'idle', 0, 'continue'
+        )
+      `;
+
+      // Non-stopped provider session bound to withLiveSessionId.
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_provider_sessions (
+          provider_session_id, thread_id, provider, status, model, updated_at, payload_json
+        ) VALUES (
+          'ps:guard-1', ${withLiveSessionId}, 'codex', 'error', 'gpt-5.4', ${createdIso}, '{}'
+        )
+      `;
+
+      // Message attachment on withAttachmentId.
+      yield* sql`
+        UPDATE orchestration_v2_projection_messages
+        SET payload_json = json_set(payload_json, '$.attachments', json('[{"id":"att-1"}]'))
+        WHERE thread_id = ${withAttachmentId}
+      `;
+
+      yield* TestClock.adjust("15 days");
+      yield* maintenance.pruneEventStore();
+
+      for (const guardedId of [
+        withLiveChildId,
+        withActiveSubagentId,
+        withScheduledTaskId,
+        withLiveSessionId,
+        withAttachmentId,
+      ]) {
+        assert.isAbove(yield* contentRowCount(guardedId), 0, guardedId);
+        const row = yield* sql<{ readonly deleted_at: string | null }>`
+          SELECT deleted_at FROM orchestration_v2_projection_threads WHERE thread_id = ${guardedId}
+        `;
+        assert.isNull(row[0]?.deleted_at ?? null, guardedId);
+      }
+
+      // Control thread without guards still expires and purges.
+      assert.equal(yield* contentRowCount(eligibleId), 0);
+      const expired = yield* sql<{ readonly deleted_at: string | null }>`
+        SELECT deleted_at FROM orchestration_v2_projection_threads WHERE thread_id = ${eligibleId}
+      `;
+      assert.isNotNull(expired[0]?.deleted_at ?? null);
     }).pipe(Effect.provide(layerTest)),
 );
