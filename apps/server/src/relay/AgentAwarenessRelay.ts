@@ -601,6 +601,8 @@ export const make = Effect.gen(function* () {
       return;
     }
     if (relayConfig.environmentCredential === rejectedEnvironmentCredential) {
+      // Drop the cached rejected credential so a relink is seen on the next publish immediately.
+      forgetPublishSettings();
       yield* cancelPublishRetries;
       yield* Effect.logDebug("agent activity publish skipped; relay rejected this link", {
         threadId,

@@ -1209,8 +1209,9 @@ it.effect("a task delegated to the box wakes the laptop's parent when it ends th
         status: "completed",
         summary: "All 412 tests pass on the box.",
         latestTerminalStatus: "completed",
-        latestTerminalSummary: null,
       });
+      // The fork's agent results leave out null fields.
+      expect(status.structuredContent).not.toHaveProperty("latestTerminalSummary");
       // Delivery validation still reads messages; choosing the observer does not need another read.
       expect(messageReads).toHaveLength(2);
       expect(messageReads.filter((query) => !/\bmessage_id\s+IN\b/i.test(query))).toHaveLength(1);
@@ -1692,8 +1693,9 @@ it.effect.each(["Working before the provider failed."])(
           status: "failed",
           summary: error,
           latestTerminalStatus: "failed",
-          latestTerminalSummary: null,
         });
+        // The fork's agent results leave out null fields.
+        expect(status.structuredContent).not.toHaveProperty("latestTerminalSummary");
         const offered = yield* SubscriptionRef.changes(offers).pipe(
           Stream.filter((seen) => seen.some((offer) => offer.threadId === parentThreadId)),
           Stream.runHead,
