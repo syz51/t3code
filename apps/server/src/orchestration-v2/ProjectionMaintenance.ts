@@ -933,27 +933,37 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             )
           `;
 
+          // parent_node_id has no index (dropped in migration 136) and is thread-local. Check it
+          // once per thread on the reader; the batch DELETE relies on threadStillSettled for TOCTOU
+          // (same as runtime_requests, run_attempts, and reasoning parent_item_id below) and uses
+          // +thread_id so SQLite probes only the batch's primary keys under the writer lock.
           const leafNodes = yield* sql<{ readonly node_id: string }>`
             SELECT node.node_id
             FROM orchestration_v2_projection_nodes AS node
             WHERE node.thread_id = ${threadId}
               AND node.kind IN ${sql.in(SETTLED_LEAF_NODE_KINDS)}
               AND node.status IN ${sql.in(SETTLED_NODE_STATUSES)}
-              AND NOT EXISTS (
-                SELECT 1 FROM orchestration_v2_projection_nodes AS child
-                WHERE child.parent_node_id = node.node_id
+              AND node.node_id NOT IN (
+                SELECT child.parent_node_id
+                FROM orchestration_v2_projection_nodes AS child
+                WHERE child.thread_id = ${threadId}
+                  AND child.parent_node_id IS NOT NULL
               )
               AND NOT EXISTS (
                 SELECT 1 FROM orchestration_v2_projection_provider_threads AS pt
                 WHERE pt.owner_node_id = node.node_id
               )
-              AND NOT EXISTS (
-                SELECT 1 FROM orchestration_v2_projection_runtime_requests AS rr
-                WHERE rr.thread_id = ${threadId} AND rr.node_id = node.node_id
+              AND node.node_id NOT IN (
+                SELECT rr.node_id
+                FROM orchestration_v2_projection_runtime_requests AS rr
+                WHERE rr.thread_id = ${threadId}
+                  AND rr.node_id IS NOT NULL
               )
-              AND NOT EXISTS (
-                SELECT 1 FROM orchestration_v2_projection_run_attempts AS ra
-                WHERE ra.thread_id = ${threadId} AND ra.root_node_id = node.node_id
+              AND node.node_id NOT IN (
+                SELECT ra.root_node_id
+                FROM orchestration_v2_projection_run_attempts AS ra
+                WHERE ra.thread_id = ${threadId}
+                  AND ra.root_node_id IS NOT NULL
               )
               AND (
                 node.run_id IS NULL
@@ -975,13 +985,9 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             const deleted = yield* sql<{ readonly node_id: string }>`
               DELETE FROM orchestration_v2_projection_nodes
               WHERE node_id IN ${sql.in(batch)}
-                AND thread_id = ${threadId}
+                AND +thread_id = ${threadId}
                 AND kind IN ${sql.in(SETTLED_LEAF_NODE_KINDS)}
                 AND status IN ${sql.in(SETTLED_NODE_STATUSES)}
-                AND NOT EXISTS (
-                  SELECT 1 FROM orchestration_v2_projection_nodes AS child
-                  WHERE child.parent_node_id = orchestration_v2_projection_nodes.node_id
-                )
                 AND NOT EXISTS (
                   SELECT 1 FROM orchestration_v2_projection_provider_threads AS pt
                   WHERE pt.owner_node_id = orchestration_v2_projection_nodes.node_id
@@ -1021,7 +1027,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
                   const deleted = yield* sql<{ readonly turn_item_id: string }>`
                     DELETE FROM orchestration_v2_projection_turn_items
                     WHERE turn_item_id IN ${sql.in(batch)}
-                      AND thread_id = ${threadId}
+                      AND +thread_id = ${threadId}
                       AND type = 'reasoning'
                       AND status IN ${sql.in(SETTLED_ITEM_STATUSES)}
                       AND ${threadStillSettled}
