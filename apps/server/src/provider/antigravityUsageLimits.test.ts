@@ -103,7 +103,7 @@ describe("Antigravity usage limits", () => {
         });
         const limits = yield* usage.probe;
         expect(limits.unavailable).toBeUndefined();
-        expect(limits.credentialFingerprint).toBe("keyring:oauth-personal");
+        expect(limits.credentialFingerprint).toBeUndefined();
         expect(limits.windows).toEqual([
           {
             id: "gemini-5h",

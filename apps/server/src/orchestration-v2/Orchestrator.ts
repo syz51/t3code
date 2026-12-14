@@ -16825,7 +16825,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // the same grace as queued work, without keeping an abandoned failure open forever.
     return (
       run.status === "failed" &&
-      run.restartContinuationOfRunId !== undefined &&
       run.completedAt !== null &&
       Math.abs(
         DateTime.toEpochMillis(yield* DateTime.now) - DateTime.toEpochMillis(run.completedAt),

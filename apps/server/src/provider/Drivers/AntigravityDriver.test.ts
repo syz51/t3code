@@ -1613,7 +1613,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         expect(usageLaunch?.environment.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("true");
         const usageTempDir = usageLaunch?.environment[windowsHost ? "TEMP" : "TMPDIR"];
         expect(usageTempDir?.startsWith(`${h.directories.runtimeTemp}${h.path.sep}`)).toBe(true);
-        expect(refreshed.usageLimits?.credentialFingerprint).toBe("keyring:oauth-personal");
+        expect(refreshed.usageLimits?.credentialFingerprint).toBeUndefined();
         yield* h.assertClosed;
       }),
   );

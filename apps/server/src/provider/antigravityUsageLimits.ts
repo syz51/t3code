@@ -147,8 +147,6 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const platform = yield* HostProcess.Platform;
   const caBundlePath = yield* resolveAntigravityCaBundle(platform, input.environment);
-  const credentialFingerprint =
-    input.authMethod === "oauth-personal" ? "keyring:oauth-personal" : undefined;
 
   let cliEmail: string | undefined;
   const run = Effect.fn("AntigravityUsage.run")(function* (
@@ -226,7 +224,7 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
       "--json",
     ]);
     if (Number(exitCode) === 0) {
-      const limits = antigravityUsageOutputToLimits(stdout.text, checkedAt, credentialFingerprint);
+      const limits = antigravityUsageOutputToLimits(stdout.text, checkedAt);
       if (!limits.windows.length) return limits;
 
       // A shared keyring login can change outside T3 during the quota read. Only merge

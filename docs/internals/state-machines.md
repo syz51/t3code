@@ -1643,32 +1643,19 @@ Owner check: `git diff --stat origin/main...origin/fork` shows only `apps/server
 
 ### E-M7. Shell stream subscription
 
-- Owner: both (the handler is upstream; the fork changed `projectShellItems`, `apps/server/src/ws.ts:1200-1225`)
+- Owner: upstream (`apps/server/src/ws.ts` replaced the fork's `ShellThreadReads` service with a per-commit `shellReads` WeakMap).
 - Stored in: memory per subscription; shell rows in SQLite (Area A).
-- States: initial snapshot; resume by replay; resume by snapshot (gap above `SHELL_RESUME_MAX_GAP = 1_000`, `apps/server/src/ws.ts:684`); live.
+- States: initial snapshot; resume by replay; resume by snapshot (gap above `SHELL_RESUME_MAX_GAP = 1_000`, `apps/server/src/ws.ts`); live.
 - Transitions:
-  - handler: `apps/server/src/ws.ts:1114-1380`; live part from `liveFrom`, `:1235-1244`; item projection through the shared reads of M8, `:1204`.
+  - handler: `apps/server/src/ws.ts`; item projection shares batch shell reads across subscribers of the same commit via the `shellReads` WeakMap.
 - Restart: lost; the client resubscribes.
 - Explicit or implicit: implicit; the resume choice is inline in the handler.
 - Gaps:
-  - none claimed. Pinned behaviour: `apps/server/src/ws.test.ts:459` ("shell groups read distinct threads once and keep each event's own sequence"), command `vp test run src/ws.test.ts -t "shell groups read distinct threads"`, exit 0, 1 passed, 25 skipped; `vp test run src/orchestration-v2/ShellStream.test.ts`, exit 0, 17 passed. I wrote no probe for the handler.
+  - none claimed.
 
-### E-M8. Shared shell thread reads (cache of in-flight and just-settled reads)
+### E-M8. Shared shell thread reads (superseded by upstream `ws.ts`)
 
-- Owner: fork (`apps/server/src/orchestration-v2/ShellThreadReads.ts` is new in the fork)
-- Stored in: memory (`latest` map thread id -> read, `apps/server/src/orchestration-v2/ShellThreadReads.ts:48`).
-- States per thread: no entry; in flight; settled and usable (kept `SETTLED_READ_KEPT_MS = 1_000`, `:28`); expired.
-- Transitions:
-  - no entry or not usable -> in flight: `read` forks one load for all threads that need one. Enforced at `apps/server/src/orchestration-v2/ShellThreadReads.ts:104` (fork at `:139`).
-  - in flight -> settled: `load` settles each read; a failed batch read falls back to per-thread reads (`:72`), and a failed load fails every sharer (`:99`).
-  - settled -> expired -> removed: the eviction loop in `read` stops at the first usable entry (`:111-114`).
-- Restart: lost; no effect, the store is the source.
-- Explicit or implicit: implicit; the state of an entry is derived from its fields and the clock.
-- Gaps:
-  - **E-G8.1** [cache staleness] Suspected: an expired entry behind an in-flight entry stays in the map and could answer a later event. **Verdict:** refuted.
-    - Evidence: probe `<probes>/ShellThreadReads.eviction.probe.test.ts` (was `apps/server/src/orchestration-v2/ShellThreadReads.eviction.probe.test.ts`), command `vp test run src/orchestration-v2/ShellThreadReads.eviction.probe.test.ts -t "PROBE"`, exit 0, 1 passed, 1 skipped. The test asserts the correct behaviour and passes: the expired entry is not reused. It only stays in memory until the entry in front of it settles.
-  - **E-G8.2** [lost information] One failed read fails every subscriber that shares it. **Verdict:** by design.
-    - Evidence: `apps/server/src/orchestration-v2/ShellThreadReads.test.ts:92` ("a failed read is reported to its subscribers and not kept") and `:113` ("a read that dies fails its subscribers instead of leaving them waiting"). Command `vp test run src/orchestration-v2/ShellThreadReads.test.ts`, exit 0, 4 passed. - Boundary: the rows come from the shell row query in `apps/server/src/orchestration-v2/ProjectionStore.ts` (Area A).
+- Owner: upstream (`apps/server/src/ws.ts` `shellReads` WeakMap; the fork's `ShellThreadReads.ts` service and test were removed during the 2026-12-14 upstream sync).
 
 ### E-M9. Auth sessions
 
