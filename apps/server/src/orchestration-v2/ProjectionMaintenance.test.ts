@@ -1240,6 +1240,16 @@ it.effect("prunes settled leaf nodes and cleared reasoning without touching stru
           now: createdAt,
         }),
         makeNodeEvent({
+          id: "node:leaf-tool-2",
+          threadId,
+          runId: runSingle,
+          rootNodeId: rootSingle,
+          parentNodeId: rootSingle,
+          kind: "tool_call",
+          status: "completed",
+          now: createdAt,
+        }),
+        makeNodeEvent({
           id: "node:leaf-msg",
           threadId,
           runId: runSingle,
@@ -1374,14 +1384,16 @@ it.effect("prunes settled leaf nodes and cleared reasoning without touching stru
             output: "hi",
           },
         },
-        // Already-cleared reasoning item (backfill case): must be deleted with its position.
-        {
-          id: EventId.make("e:lp:cleared-reasoning"),
-          type: "turn-item.updated",
+        // Already-cleared reasoning items (backfill case; 4 items force batch IN-list PK check).
+        ...([3, 4, 5, 6] as const).map((ordinal, index) => ({
+          id: EventId.make(`e:lp:cleared-reasoning-${index}`),
+          type: "turn-item.updated" as const,
           threadId,
           occurredAt: createdAt,
           payload: {
-            id: TurnItemId.make("turn-item:cleared-reasoning"),
+            id: TurnItemId.make(
+              index === 0 ? "turn-item:cleared-reasoning" : `turn-item:cleared-reasoning-${index}`,
+            ),
             threadId,
             runId: runSingle,
             nodeId: rootSingle,
@@ -1389,17 +1401,17 @@ it.effect("prunes settled leaf nodes and cleared reasoning without touching stru
             providerTurnId: null,
             nativeItemRef: null,
             parentItemId: null,
-            ordinal: 3,
-            status: "completed",
+            ordinal,
+            status: "completed" as const,
             title: "cleared",
             startedAt: createdAt,
             completedAt: createdAt,
             updatedAt: createdAt,
-            type: "reasoning",
+            type: "reasoning" as const,
             text: "",
             streaming: false,
           },
-        },
+        })),
       ],
     });
 
@@ -1496,9 +1508,80 @@ it.effect("prunes settled leaf nodes and cleared reasoning without touching stru
     `;
 
     yield* TestClock.adjust("7 days");
-    const pass = yield* maintenance.pruneEventStore();
-    // 3 deleted leaf nodes + 1 deleted cleared reasoning item + 1 deleted position row = 5.
-    assert.equal(pass.purgedRowCount, 5);
+    const observedStatements: Array<ReturnType<Statement.Statement<unknown>["compile"]>> = [];
+    const observePlans: Statement.Transformer = (statement) => {
+      const compiled = statement.compile();
+      if (
+        /^\s*(?:SELECT[\s\S]+?FROM|DELETE FROM)\s+(?:orchestration_v2_projection_nodes|orchestration_v2_projection_turn_items|orchestration_v2_turn_item_positions)\b/.test(
+          compiled[0],
+        )
+      ) {
+        observedStatements.push(compiled);
+      }
+      return Effect.succeed(statement);
+    };
+    const pass = yield* maintenance
+      .pruneEventStore()
+      .pipe(Effect.provideService(Statement.CurrentTransformer, observePlans));
+    // 4 deleted leaf nodes + 4 deleted cleared reasoning items + 4 deleted position rows = 12.
+    assert.equal(pass.purgedRowCount, 12);
+
+    const nodeSelects = observedStatements.filter(([query]) =>
+      /^\s*SELECT[\s\S]+?FROM orchestration_v2_projection_nodes\b/.test(query),
+    );
+    const nodeDeletes = observedStatements.filter(([query]) =>
+      /^\s*DELETE FROM orchestration_v2_projection_nodes\b/.test(query),
+    );
+    const itemDeletes = observedStatements.filter(([query]) =>
+      /^\s*DELETE FROM orchestration_v2_projection_turn_items\b/.test(query),
+    );
+    assert.isAtLeast(nodeSelects.length, 1);
+    assert.isAtLeast(nodeDeletes.length, 1);
+    assert.isAtLeast(itemDeletes.length, 1);
+    for (const [query, params] of observedStatements) {
+      const plan = yield* sql.unsafe<{ readonly detail: string }>(
+        `EXPLAIN QUERY PLAN ${query}`,
+        params,
+      );
+      assert.isFalse(
+        plan.some((row) => /^SCAN\b/.test(row.detail)),
+        `Unexpected full-table scan for query:\n${query}\nPlan: ${JSON.stringify(plan)}`,
+      );
+    }
+    for (const [query, params] of nodeDeletes) {
+      const plan = yield* sql.unsafe<{ readonly detail: string }>(
+        `EXPLAIN QUERY PLAN ${query}`,
+        params,
+      );
+      assert.isTrue(
+        plan.some((row) =>
+          row.detail.includes(
+            "SEARCH orchestration_v2_projection_nodes USING INDEX sqlite_autoindex_orchestration_v2_projection_nodes_1",
+          ),
+        ),
+        JSON.stringify(plan),
+      );
+      assert.isFalse(
+        plan.some((row) =>
+          row.detail.includes("orchestration_v2_projection_nodes_settled_leaf_idx"),
+        ),
+        JSON.stringify(plan),
+      );
+    }
+    for (const [query, params] of itemDeletes) {
+      const plan = yield* sql.unsafe<{ readonly detail: string }>(
+        `EXPLAIN QUERY PLAN ${query}`,
+        params,
+      );
+      assert.isTrue(
+        plan.some((row) =>
+          row.detail.includes(
+            "SEARCH orchestration_v2_projection_turn_items USING INDEX sqlite_autoindex_orchestration_v2_projection_turn_items_1",
+          ),
+        ),
+        JSON.stringify(plan),
+      );
+    }
 
     const remainingNodeIds = (yield* sql<{ readonly node_id: string }>`
         SELECT node_id FROM orchestration_v2_projection_nodes
