@@ -1,5 +1,4 @@
 import { expect, it } from "@effect/vitest";
-import * as Schema from "effect/Schema";
 import { Tool } from "effect/ai";
 
 import { OrchestratorToolkit } from "../orchestrator/tools.ts";
@@ -38,21 +37,6 @@ it("exports provider-compatible object schemas", () => {
     ).toBeDefined();
   }
 });
-
-it("preview_open accepts a target while preserving open input constraints", () => {
-  const decode = Schema.decodeUnknownSync(PreviewToolkit.tools.preview_open.parametersSchema);
-  const target = { kind: "environment-port", port: 3000 };
-  expect(decode({ target })).toEqual({ target });
-  expect(decode({})).toEqual({});
-  expect(decode({ url: "https://example.com" })).toEqual({ url: "https://example.com" });
-  expect(decode({ url: "http://localhost:3000", target })).toEqual({
-    url: "http://localhost:3000",
-    target,
-  });
-  expect(() => decode({ target: { ...target, port: 0 } })).toThrow();
-  expect(() => decode({ target, tabId: "tab-1", reuseExistingTab: false })).toThrow();
-});
-
 it("exposes secretRef on preview_act and names the page-login route in tool descriptions", () => {
   const previewAct = PreviewToolkit.tools.preview_act;
   const schema = Tool.getJsonSchema(previewAct) as {

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Reads native SQLite child links via worker thread, file mtimes, and POSIX open-file probes directly.
+// oxlint-disable effecttsgo/node-builtin-import -- Reads native SQLite child links via worker thread, file mtimes, and POSIX open-file probes directly.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";

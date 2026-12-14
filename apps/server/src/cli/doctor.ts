@@ -7,23 +7,17 @@ import * as Option from "effect/Option";
 import { Command, Flag, GlobalFlag, Prompt } from "effect/cli";
 
 import * as BootService from "../cloud/bootService.ts";
+import * as ServerConfig from "../config.ts";
 import * as DatabaseMaintenance from "../persistence/DatabaseMaintenance.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as AntigravitySessionRetention from "../provider/acp/AntigravitySessionRetention.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import { isProcessAlive, readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
+import { readServerSettingsFileFailure } from "../serverSettings.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
 import * as CliService from "./service.ts";
 
-// Pick the unit after rounding, so a size just under 1 GiB reads "1.00 GiB", not "1024.0 MiB".
-const formatBytes = (bytes: number) => {
-  const mebibytes = (bytes / 1024 ** 2).toFixed(1);
-  const kibibytes = Math.ceil(bytes / 1024);
-  return Number(mebibytes) >= 1024
-    ? `${(bytes / 1024 ** 3).toFixed(2)} GiB`
-    : kibibytes >= 1024
-      ? `${mebibytes} MiB`
-      : `${kibibytes} KiB`;
-};
+const formatBytes = DatabaseMaintenance.formatDatabaseBytes;
 
 const formatElapsed = (nanos: bigint) => {
   const seconds = Number(nanos / 1_000_000_000n);
@@ -63,6 +57,15 @@ const lockServerHome = Effect.fn("runDoctor.lockServerHome")(function* (paths: {
   );
 });
 
+// The server only logs this and runs on defaults, which hides every custom provider.
+const reportSettingsFile = Effect.fn("runDoctor.reportSettingsFile")(function* () {
+  const failure = yield* readServerSettingsFileFailure;
+  if (Option.isNone(failure)) return;
+  yield* Console.log(
+    `Settings file rejected: ${failure.value.settingsPath}\n  T3 Code is using default settings and cannot save changes until this file is fixed:\n  ${failure.value.reason.replaceAll("\n", "\n  ")}`,
+  );
+});
+
 export const runDoctor = Effect.fn("runDoctor")(function* (
   paths: { readonly dbPath: string; readonly serverRuntimeStatePath: string },
   options: { readonly fix: boolean; readonly dryRun: boolean; readonly interactive?: boolean },
@@ -72,6 +75,7 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
   const status = yield* maintenance.inspect(databasePath);
   const antigravity =
     yield* AntigravitySessionRetention.inspectAntigravitySessionsOffline(databasePath);
+  const incrementalVacuumEnabled = status.autoVacuum === 2;
   yield* Console.log(
     `Database: ${formatBytes(status.databaseBytes)}, ${formatBytes(status.reclaimableBytes)} reclaimable.`,
   );
@@ -96,19 +100,19 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
     }
   }
   const repairs = [
-    ...(status.incrementalVacuumEnabled && status.reclaimableBytes === 0
+    ...(incrementalVacuumEnabled && status.reclaimableBytes === 0
       ? []
       : [
           {
             id: "database" as const,
             title: "Reclaim database space",
             description: `${
-              status.incrementalVacuumEnabled
+              incrementalVacuumEnabled
                 ? "Returns unused space to disk."
                 : "Returns unused space to disk and turns on automatic shrinking."
             }\n  Rewrites the whole ${formatBytes(status.databaseBytes)} database, which can take more than an hour on a large database or slow disk.\n  Pauses the background service, if installed, while it runs and may need temporary disk space.`,
             recommended:
-              !status.incrementalVacuumEnabled ||
+              !incrementalVacuumEnabled ||
               status.reclaimableBytes >= DATABASE_COMPACTION_RECOMMENDED_BYTES,
           },
         ]),
@@ -179,6 +183,13 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
   const runDatabase = selected.includes("database");
   const runAntigravity = selected.includes("antigravity");
   if (runDatabase || runAntigravity) {
+    if (runDatabase) {
+      // Check free space before pausing the background service or pruning the event store.
+      yield* DatabaseMaintenance.checkReclaimSpace(
+        databasePath,
+        Math.max(0, status.databaseBytes - status.reclaimableBytes),
+      );
+    }
     const service = yield* BootService.BootService;
     if (runDatabase) {
       yield* Console.log("\nReclaiming database space. Each step is shown as it starts.");
@@ -196,7 +207,7 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
         Effect.andThen(
           Effect.gen(function* () {
             if (runDatabase) {
-              const result = yield* maintenance.compact(databasePath, reportStep);
+              const result = yield* maintenance.compact(databasePath, status, reportStep);
               const now = yield* Clock.monotonicTimeNanos;
               yield* Console.log(
                 `Done in ${formatElapsed(now - startedAt)}: ${formatBytes(result.beforeBytes)} -> ${formatBytes(result.afterBytes)}, ${result.deletedEventCount} superseded ${result.deletedEventCount === 1 ? "event" : "events"} removed, ${result.compactedTurnItemCount} settled turn items trimmed.`,
@@ -247,6 +258,9 @@ export const doctorCommand = Command.make("doctor", {
       const config = yield* resolveCliAuthConfig(flags, logLevel, {
         prepareDirectories: !flags.dryRun,
       });
+      yield* reportSettingsFile().pipe(
+        Effect.provide(ManagedPolicy.layer.pipe(Layer.provideMerge(ServerConfig.layer(config)))),
+      );
       yield* runDoctor(config, { fix: flags.fix, dryRun: flags.dryRun }).pipe(
         Effect.provide(Layer.merge(DatabaseMaintenance.layer, CliService.layer(config))),
       );

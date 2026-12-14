@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Drives the real shell update script against a local SQLite fixture.
+// oxlint-disable effecttsgo/node-builtin-import -- Drives the real shell update script against a local SQLite fixture.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";

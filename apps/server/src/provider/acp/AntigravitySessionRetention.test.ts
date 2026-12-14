@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- fixtures write native SQLite session files and adjust file mtimes.
+// oxlint-disable effecttsgo/node-builtin-import -- fixtures write native SQLite session files and adjust file mtimes.
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
