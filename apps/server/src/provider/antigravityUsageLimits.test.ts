@@ -52,6 +52,8 @@ const USAGE_OUTPUT = {
   },
 };
 
+const USER_HOME = "/t3-test-user-home";
+
 const shellQuote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 
 const probeWith = Effect.fn("probeWith")(function* (input: {
@@ -66,16 +68,15 @@ const probeWith = Effect.fn("probeWith")(function* (input: {
   const executablePath = path.join(root, "agy");
   yield* fs.writeFileString(executablePath, `#!/bin/sh\n${input.script}\n`);
   yield* fs.chmod(executablePath, 0o755);
-  const usage = yield* makeAntigravityUsageProbe({
+  return yield* makeAntigravityUsageProbe({
     profileDirectory,
     authMethod: "oauth-personal",
-    environment: { PATH: "/usr/bin:/bin", HOME: "/real/home", ...input.environment },
+    environment: { PATH: "/usr/bin:/bin", HOME: USER_HOME, ...input.environment },
     executable: Effect.succeed({
       executablePath,
       version: input.version === undefined ? "1.5.22" : input.version,
     }),
   });
-  return yield* usage.probe;
 });
 
 // The fake agy is a POSIX shell script.
@@ -84,35 +85,30 @@ describe("Antigravity usage limits", () => {
     it.effect("reads `agy usage --json` using the CLI's native keyring without token files", () =>
       Effect.gen(function* () {
         if (yield* HostProcess.isWindows) return;
-        const limits = yield* probeWith({
+        const usage = yield* probeWith({
           environment: {
             DISPLAY: ":99",
             SSH_CONNECTION: "10.0.0.1 50000 10.0.0.2 22",
             AGY_ACP_FORCE_FILE_STORAGE: "1",
           },
           script: [
-            `[ "$1 $2" = "usage --json" ] || exit 9`,
-            `[ "$HOME" = "/real/home" ] || exit 8`,
+            `[ "$HOME" = ${USER_HOME} ] || exit 8`,
             `[ -z "\${AGY_ACP_FORCE_FILE_STORAGE:-}" ] || exit 7`,
             `[ -z "\${DISPLAY:-}" ] || exit 6`,
             `[ "$AGENT_BOARD_HOOKS" = "off" ] || exit 5`,
+            `if [ "$1 $2" = "login --status" ]; then exit 1; fi`,
+            `[ "$1 $2" = "usage --json" ] || exit 9`,
             `printf '%s' ${shellQuote(JSON.stringify(USAGE_OUTPUT))}`,
           ].join("\n"),
         });
+        const limits = yield* usage.probe;
         expect(limits.unavailable).toBeUndefined();
         expect(limits.credentialFingerprint).toBe("keyring:oauth-personal");
         expect(limits.windows).toEqual([
           {
-            id: "3p-5h",
-            kind: "session",
-            label: "Claude and GPT models · 5-hour",
-            usedPercent: 0,
-            windowDurationMins: 300,
-          },
-          {
             id: "gemini-5h",
             kind: "session",
-            label: "Gemini Models · 5-hour",
+            label: "Session",
             usedPercent: 100,
             resetsAt: "2026-12-02T20:37:12.000Z",
             windowDurationMins: 300,
@@ -120,11 +116,83 @@ describe("Antigravity usage limits", () => {
           {
             id: "gemini-weekly",
             kind: "weekly",
-            label: "Gemini Models · Weekly",
+            label: "Weekly",
             usedPercent: expect.closeTo(56.72, 2),
             resetsAt: "2026-12-08T06:54:52.000Z",
             windowDurationMins: 10080,
           },
+          {
+            id: "3p-5h",
+            kind: "session",
+            label: "Claude and GPT session",
+            usedPercent: 0,
+            windowDurationMins: 300,
+          },
+        ]);
+      }).pipe(Effect.scoped),
+    );
+
+    it.effect("reads the CLI's own sign-in from the user's home without a profile token", () =>
+      Effect.gen(function* () {
+        if (yield* HostProcess.isWindows) return;
+        const usage = yield* probeWith({
+          script: [
+            `[ "$HOME" = ${USER_HOME} ] || { echo 'Error: Please sign in to view account usage.' >&2; exit 1; }`,
+            `if [ "$1 $2" = "login --status" ]; then echo 'Signed in as person@x.com (Google OAuth).'; exit 0; fi`,
+            `printf '%s' ${shellQuote(JSON.stringify(USAGE_OUTPUT))}`,
+          ].join("\n"),
+        });
+        const limits = yield* usage.probe;
+        expect(limits.unavailable).toBeUndefined();
+        expect(limits.windows).toHaveLength(3);
+        expect(yield* usage.accountEmail).toBe("person@x.com");
+        yield* usage.clear;
+        expect(yield* usage.accountEmail).toBeUndefined();
+      }).pipe(Effect.scoped),
+    );
+
+    it.effect("groups Gemini 5-hour and weekly ahead of Claude and GPT windows", () =>
+      Effect.gen(function* () {
+        if (yield* HostProcess.isWindows) return;
+        const payload = {
+          ...USAGE_OUTPUT,
+          command: {
+            ...USAGE_OUTPUT.command,
+            data: {
+              groups: [
+                {
+                  name: "Claude and GPT models",
+                  buckets: [
+                    {
+                      id: "3p-weekly",
+                      name: "Weekly Limit Remaining",
+                      window: "weekly",
+                      remaining_fraction: 0.6,
+                      reset_time: "2026-12-08T06:54:52Z",
+                    },
+                    {
+                      id: "3p-5h",
+                      name: "Five Hour Limit Remaining",
+                      window: "5h",
+                      remaining_fraction: 0.9,
+                      reset_time: "2026-12-02T20:37:12Z",
+                    },
+                  ],
+                },
+                USAGE_OUTPUT.command.data.groups[0],
+              ],
+            },
+          },
+        };
+        const usage = yield* probeWith({
+          script: `printf '%s' ${shellQuote(JSON.stringify(payload))}`,
+        });
+        const limits = yield* usage.probe;
+        expect(limits.windows.map((window) => [window.id, window.label])).toEqual([
+          ["gemini-5h", "Session"],
+          ["gemini-weekly", "Weekly"],
+          ["3p-5h", "Claude and GPT session"],
+          ["3p-weekly", "Claude and GPT weekly"],
         ]);
       }).pipe(Effect.scoped),
     );
@@ -160,7 +228,8 @@ describe("Antigravity usage limits", () => {
     ])("reports $name as unavailable", ({ script, version, expected }) =>
       Effect.gen(function* () {
         if (yield* HostProcess.isWindows) return;
-        const limits = yield* probeWith({ script, ...(version === undefined ? {} : { version }) });
+        const usage = yield* probeWith({ script, ...(version === undefined ? {} : { version }) });
+        const limits = yield* usage.probe;
         expect(limits.windows).toEqual([]);
         expect(limits.unavailable).toMatchObject(expected);
       }).pipe(Effect.scoped),

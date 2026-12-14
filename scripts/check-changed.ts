@@ -1,7 +1,7 @@
-// @effect-diagnostics nodeBuiltinImport:off - hashes inputs with node:crypto and sizes the budget with node:os.
-// Runs CI's fast checks for this branch's changes: format and lint of the
-// changed files, knip, generated GraphQL operations, typecheck of the affected
-// packages and their dependents, the test files beside the changed files, and
+// oxlint-disable effecttsgo/node-builtin-import -- hashes inputs with node:crypto and sizes the budget with node:os.
+// Runs CI's fast checks for this branch's changes: format of the
+// changed files, knip, generated GraphQL operations, i18n catalogs, lint and type check of the
+// affected packages and their dependents, the test files beside the changed files, and
 // the cross-file checks those miss (agent context budget, React Compiler
 // coverage of the changed client files).
 // A dependency change also gets the unused-patch install check below. CI still
@@ -9,6 +9,8 @@
 //
 //   vp run check:changed                  compare against the closest merge base with any remote main or fork
 //   vp run check:changed <ref>            compare against the merge base with <ref>
+//   vp run check:changed --compact        only print failing/timed-out step output plus summary
+//   vp run check:changed --format         format changed files before running checks (opt-in)
 //   vp run check:changed --concurrency 1  run the steps one at a time
 //
 // Uncommitted and untracked files count. Affected packages come from
@@ -50,15 +52,48 @@ export const defaultConcurrency = (cores: number, availableBytes: number) =>
 
 export type Outcome = "pass" | "FAIL" | "TIMEOUT";
 
-export interface StepResult {
-  readonly ok: boolean;
-  readonly output: string;
-  readonly summaryNote?: string;
-}
+// Matches ANSI CSI sequences so diagnostic detection works when FORCE_COLOR=1.
+const ANSI_ESCAPE = /\u001b\[[0-9;]*m/g;
+const PRIMARY_DIAGNOSTIC_LINE = /(?:^|\s)(?:FAIL\b|×\s|✕\s|✗\s|error\s+TS\d+:)/;
+const FALLBACK_DIAGNOSTIC_LINE =
+  /(?:^|\s)(?:Error:|AssertionError|SyntaxError|TypeError|ReferenceError|ERR_[A-Z0-9_]+|error:)/;
+
+export const compactStepOutput = (output: string, maxLines = 40): string => {
+  const raw = output.trimEnd().split(/\r?\n/);
+  let first = 0;
+  while (first < raw.length && raw[first]!.trim() === "") first += 1;
+  const lines = raw.slice(first);
+  if (lines.length <= maxLines) return lines.join("\n");
+  const stripped = lines.map((line) => line.replace(ANSI_ESCAPE, ""));
+  let firstDiag = stripped.findIndex((line) => PRIMARY_DIAGNOSTIC_LINE.test(line));
+  if (firstDiag < 0) {
+    firstDiag = stripped.findIndex((line) => FALLBACK_DIAGNOSTIC_LINE.test(line));
+  }
+  if (firstDiag >= 0) {
+    const start = Math.min(Math.max(0, firstDiag - 2), Math.max(0, lines.length - maxLines));
+    const end = Math.min(lines.length, start + maxLines);
+    const out: Array<string> = [];
+    if (start > 0) out.push(`... (${start} earlier lines omitted)`);
+    out.push(...lines.slice(start, end));
+    if (end < lines.length) {
+      out.push(
+        `... (${lines.length - end} more lines omitted; rerun without --compact for full output)`,
+      );
+    }
+    return out.join("\n");
+  }
+  const head = Math.floor(maxLines / 2);
+  const tail = maxLines - head;
+  return [
+    ...lines.slice(0, head),
+    `... (${lines.length - maxLines} lines omitted; rerun without --compact for full output)`,
+    ...lines.slice(lines.length - tail),
+  ].join("\n");
+};
 
 export interface Step<R> {
   readonly name: string;
-  readonly run: Effect.Effect<StepResult, never, R>;
+  readonly run: Effect.Effect<{ readonly ok: boolean; readonly output: string }, never, R>;
   // Budget slots the step holds: one per worker it runs in parallel.
   readonly weight?: number;
   // Vitest runs started together race to rebuild node_modules/.vitest-cache (ENOTEMPTY).
@@ -69,7 +104,11 @@ export interface Step<R> {
 // spawned, which kills each one's process group.
 export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
   steps: ReadonlyArray<Step<R>>,
-  options: { readonly concurrency: number; readonly timeoutSeconds: number },
+  options: {
+    readonly concurrency: number;
+    readonly timeoutSeconds: number;
+    readonly compact?: boolean;
+  },
 ) {
   const budget = yield* Semaphore.make(options.concurrency);
   // Steps claim budget one at a time, in order: Semaphore lets a light request
@@ -91,16 +130,14 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
           outcome === "TIMEOUT"
             ? `killed after ${options.timeoutSeconds}s`
             : `${seconds.toFixed(1)}s`;
-        yield* Console.log(`\n> vp ${step.name}  ${outcome}  ${time}`);
-        const value = Option.getOrUndefined(result);
-        const output = value?.output.trimEnd();
-        if (output) yield* Console.log(output);
-        return {
-          name: step.name,
-          outcome,
-          time,
-          ...(value?.summaryNote ? { summaryNote: value.summaryNote } : {}),
-        };
+        if (!options.compact || outcome !== "pass") {
+          yield* Console.log(`\n> vp ${step.name}  ${outcome}  ${time}`);
+          const output = Option.getOrUndefined(result)?.output.trimEnd();
+          if (output) {
+            yield* Console.log(options.compact ? compactStepOutput(output) : output);
+          }
+        }
+        return { name: step.name, outcome, time };
       });
       const slots = Math.min(step.weight ?? 1, options.concurrency);
       const limited = Effect.acquireUseRelease(
@@ -153,8 +190,40 @@ export const gitLines = (cwd: string, args: ReadonlyArray<string>) =>
   git(cwd, args).pipe(Effect.map((stdout) => stdout.toString().split("\n").filter(Boolean)));
 
 // Ignored files that checks read: generated sources, declarations, and env files.
-const checkInput = /(^|\/)\.(generated|astro)\/|\.d\.ts$|(^|\/)\.env[^/]*$/;
+const generatedInput = /(^|\/)\.(generated|astro)\//;
+const declarationInput = /\.d\.ts$/;
+const envInput = /(^|\/)\.env[^/]*$/;
+const checkInput = new RegExp(
+  `${generatedInput.source}|${declarationInput.source}|${envInput.source}`,
+);
 const inNodeModules = /(^|\/)node_modules\//;
+
+const INPUT_CATEGORY_LABELS = {
+  tracked: "tracked files",
+  untracked: "untracked files",
+  generated: "generated files",
+  declarations: "declarations",
+  env: "env files",
+  install: "install metadata",
+} as const;
+
+type InputCategory = keyof typeof INPUT_CATEGORY_LABELS;
+export type InputCategoryDigests = Readonly<Record<InputCategory, string>>;
+
+const classifyIgnoredInput = (file: string) => {
+  if (file.endsWith("/")) return "untracked" as const;
+  if (generatedInput.test(file)) return "generated" as const;
+  if (declarationInput.test(file)) return "declarations" as const;
+  return "env" as const;
+};
+
+export const changedInputCategories = (
+  before: InputCategoryDigests,
+  after: InputCategoryDigests,
+): ReadonlyArray<string> =>
+  (Object.keys(INPUT_CATEGORY_LABELS) as ReadonlyArray<InputCategory>)
+    .filter((category) => before[category] !== after[category])
+    .map((category) => INPUT_CATEGORY_LABELS[category]);
 
 // Pathspecs don't stop git from walking an ignored directory, and on Windows it follows pnpm's
 // junctions in node_modules until MAX_PATH. `--directory` lists one without entering it.
@@ -231,11 +300,11 @@ export const comparisonBase = Effect.fn("checkChanged.comparisonBase")(function*
 
 // CI's lint and knip also read Astro components' frontmatter.
 const CODE = /\.(?:[cm]?[jt]sx?|astro)$/;
-const TEST = /\.test\.[cm]?[jt]sx?$/;
+const TEST = /\.(?:test|spec|story)\.[cm]?[jt]sx?$/;
 // CI runs the .github/scripts tests with `node --test`; vitest passes a failing node:test file.
 const NODE_TEST = /^\.github[/\\]scripts[/\\]/;
 export const splitTests = (tests: Iterable<string>) => {
-  const all = [...tests];
+  const all = [...new Set([...tests].map((file) => file.replaceAll("\\", "/")))];
   return {
     vitestTests: all.filter((file) => !NODE_TEST.test(file)),
     nodeTests: all.filter((file) => NODE_TEST.test(file)),
@@ -264,167 +333,12 @@ export const docReaderTests = (files: ReadonlyArray<string>) =>
     ? ["apps/server/src/cloud/ConnectReachability.test.ts"]
     : [];
 
-const ANSI_ESCAPE = /\x1b\[[0-9;]*m/g;
-const stripAnsi = (text: string) => text.replace(ANSI_ESCAPE, "");
-
-const SIGNAL_BY_NUMBER = new Map<number, string>(
-  Object.entries(NodeOS.constants.signals).map(([name, num]) => [num, name]),
-);
-const SIGNAL_ERROR = /Process interrupted due to receipt of signal: '([^']+)'/;
-const FAILED_VITE_TASK =
-  /^\s*\[\d+\]\s+(\S+?):\s+.*\s+✗\s+\((?:exit code:\s*(-?\d+)|signal:\s*([A-Za-z0-9]+))\)\s*$/;
-
-const extractSignal = (error: unknown): string | undefined => {
-  const message = error instanceof Error ? error.message : String(error);
-  const direct = SIGNAL_ERROR.exec(message)?.[1];
-  if (direct) return direct;
-  if (typeof error === "object" && error !== null && "cause" in error) {
-    return extractSignal(error.cause);
-  }
-  return undefined;
-};
-
-const isKilledExit = (exit: {
-  readonly exitCode?: number | undefined;
-  readonly signal?: string | undefined;
-}): boolean =>
-  exit.signal !== undefined ||
-  (exit.exitCode !== undefined && exit.exitCode > 128 && exit.exitCode <= 192);
-
-const formatExitReason = (exit: {
-  readonly exitCode?: number | undefined;
-  readonly signal?: string | undefined;
-}): string => {
-  if (exit.signal !== undefined) {
-    return exit.exitCode !== undefined
-      ? `exit ${exit.exitCode}, ${exit.signal}`
-      : `signal ${exit.signal}`;
-  }
-  if (exit.exitCode !== undefined) {
-    const signal =
-      exit.exitCode > 128 && exit.exitCode <= 192
-        ? SIGNAL_BY_NUMBER.get(exit.exitCode - 128)
-        : undefined;
-    return signal ? `exit ${exit.exitCode}, ${signal}` : `exit ${exit.exitCode}`;
-  }
-  return "failed";
-};
-
-const splitViteRunSummary = (
-  output: string,
-): { readonly body: string; readonly summaryLines: ReadonlyArray<string> } => {
-  const lines = output.split(/\r?\n/);
-  const titleIndex = lines.findIndex((line) =>
-    stripAnsi(line).includes("Vite+ Task Runner • Execution Summary"),
-  );
-  if (titleIndex === -1) return { body: output.trimEnd(), summaryLines: [] };
-  const startIndex =
-    titleIndex > 0 && /^━+$/.test(stripAnsi(lines[titleIndex - 1]!).trim())
-      ? titleIndex - 1
-      : titleIndex;
-  let endIndex = lines.length - 1;
-  for (let i = titleIndex + 2; i < lines.length; i++) {
-    if (/^━+$/.test(stripAnsi(lines[i]!).trim())) {
-      endIndex = i;
-      break;
-    }
-  }
-  const body = [...lines.slice(0, startIndex), ...lines.slice(endIndex + 1)].join("\n").trimEnd();
-  return { body, summaryLines: lines.slice(startIndex, endIndex + 1) };
-};
-
-interface FailedViteTask {
-  readonly task: string;
-  readonly exitCode?: number;
-  readonly signal?: string;
-}
-
-const parseFailedViteTasks = (summaryLines: ReadonlyArray<string>): Array<FailedViteTask> => {
-  const failed: Array<FailedViteTask> = [];
-  for (const line of summaryLines) {
-    const match = FAILED_VITE_TASK.exec(stripAnsi(line));
-    if (!match) continue;
-    const [, task, exitCodeText, signal] = match;
-    failed.push({
-      task: task!,
-      ...(exitCodeText !== undefined ? { exitCode: Number(exitCodeText) } : {}),
-      ...(signal !== undefined ? { signal } : {}),
-    });
-  }
-  return failed;
-};
-
-export interface TypecheckRunResult {
-  readonly ok: boolean;
-  readonly exitCode?: number;
-  readonly signal?: string;
-  readonly output: string;
-}
-
-export const formatTypecheckResult = (
-  result: TypecheckRunResult,
-  affected: ReadonlyArray<string>,
-  concurrency: number,
-): StepResult => {
-  const { body, summaryLines } = splitViteRunSummary(result.output);
-  if (result.ok) return { ok: true, output: body };
-
-  const failedTasks = parseFailedViteTasks(summaryLines);
-  const rerunHint =
-    concurrency > 1
-      ? `Re-run with fewer workers: CHECK_CHANGED_CONCURRENCY=${Math.max(1, Math.floor(concurrency / 2))} vp run check:changed (or --concurrency ${Math.max(1, Math.floor(concurrency / 2))})`
-      : "Re-run with CHECK_CHANGED_CONCURRENCY=1 (or --concurrency 1) after freeing memory.";
-
-  if (failedTasks.length > 0) {
-    // vp run kills in-flight siblings with exit 137 when another task fails normally;
-    // only report OOM when every failed task died from exit 137 or a signal.
-    const nonSignal = failedTasks.filter((task) => !isKilledExit(task));
-    if (nonSignal.length === 0) {
-      const details = failedTasks.map((task) => `${task.task} (${formatExitReason(task)})`);
-      const message =
-        `Typecheck worker killed (likely out of memory):\n` +
-        details.map((detail) => `  - ${detail}`).join("\n") +
-        `\n${rerunHint}`;
-      return {
-        ok: false,
-        output: body ? `${body}\n${message}` : message,
-        summaryNote:
-          `KILLED: typecheck worker killed (likely out of memory): ${details.join(", ")}. ` +
-          "Lower CHECK_CHANGED_CONCURRENCY or --concurrency.",
-      };
-    }
-    const details = nonSignal.map((task) => `${task.task} (${formatExitReason(task)})`);
-    const message = `Failed typecheck tasks: ${details.join(", ")}`;
-    return {
-      ok: false,
-      output: body ? `${body}\n${message}` : message,
-    };
-  }
-
-  if (isKilledExit(result)) {
-    const target =
-      affected.length > 0 && affected.length <= 5
-        ? affected.join(", ")
-        : `${affected.length} packages`;
-    const reason = formatExitReason(result);
-    const message =
-      `Typecheck worker killed (likely out of memory): ${target} (${reason})\n` + rerunHint;
-    return {
-      ok: false,
-      output: body ? `${body}\n${message}` : message,
-      summaryNote:
-        `KILLED: typecheck (${target}) killed (${reason}, likely out of memory). ` +
-        "Lower CHECK_CHANGED_CONCURRENCY or --concurrency.",
-    };
-  }
-
-  return { ok: false, output: body };
-};
-
 const checkChanged = Effect.fn("checkChanged")(function* (input: {
   readonly ref: Option.Option<string>;
   readonly concurrency: Option.Option<number>;
   readonly timeout: Option.Option<number>;
+  readonly compact: boolean;
+  readonly format: boolean;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -454,7 +368,10 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   // --no-renames lists a rename as its old and new path, as CI does.
   const changedFiles = lines("diff", "--name-only", "--no-renames", base, "--");
   const untrackedFiles = lines("ls-files", "--others", "--exclude-standard");
-  const files = [...new Set([...(yield* changedFiles), ...(yield* untrackedFiles)])].sort();
+  const listChangedFiles = Effect.gen(function* () {
+    return [...new Set([...(yield* changedFiles), ...(yield* untrackedFiles)])].sort();
+  });
+  let files = yield* listChangedFiles;
 
   if (files.length === 0) {
     yield* Console.log(`check:changed: no changes since ${base.slice(0, 12)} (${ref}).`);
@@ -463,33 +380,15 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   yield* Console.log(`check:changed: ${files.length} files since ${base.slice(0, 12)} (${ref})`);
 
   // Ignored generated sources, declarations, env files, and install state affect check results.
-  // Include them in the key, but skip large ignored folders that no check reads.
-  // Recompute after a passing run so edits made during it are never cached as passing.
+  // Hash each category separately so a post-run mismatch names which kind of input changed.
   const ci = Option.getOrElse(yield* Config.option(Config.String("CI")), () => "");
-  const inputKey = Effect.gen(function* () {
+  const hashFiles = Effect.fn("checkChanged.hashFiles")(function* (
+    fileList: ReadonlyArray<string>,
+    prefix?: Uint8Array,
+  ) {
     const hash = NodeCrypto.createHash("sha256");
-    // CI changes test behavior (vite.config.ts rejects .only under CI).
-    hash.update(`${process.version}\0${base}\0${ci}\0`);
-    hash.update(
-      yield* git(root, [
-        "diff",
-        "--binary",
-        "--no-renames",
-        "--no-ext-diff",
-        "--no-textconv",
-        base,
-        "--",
-      ]),
-    );
-    const ignored = yield* ignoredCheckInputs(root);
-    for (const file of [
-      // Raw bytes of changed files too: .gitattributes normalizes line endings in
-      // the diff, but the formatter reads the file as it is on disk.
-      ...(yield* changedFiles),
-      ...(yield* untrackedFiles),
-      ...ignored,
-      "bun.lock",
-    ]) {
+    if (prefix) hash.update(prefix);
+    for (const file of fileList) {
       hash.update(`\0${file}\0`);
       // Untracked nested repositories are listed as directories.
       const info = yield* Effect.option(fs.stat(inRoot(file)));
@@ -499,16 +398,106 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     }
     return hash.digest("hex");
   });
-  const key = yield* inputKey;
+  const inputSnapshot = Effect.gen(function* () {
+    const diffBytes = yield* git(root, [
+      "diff",
+      "--binary",
+      "--no-renames",
+      "--no-ext-diff",
+      "--no-textconv",
+      base,
+      "--",
+    ]);
+    // Raw bytes of changed files too: .gitattributes normalizes line endings in
+    // the diff, but the formatter reads the file as it is on disk.
+    const tracked = yield* hashFiles(yield* changedFiles, diffBytes);
+    const ignored = yield* ignoredCheckInputs(root);
+    const byCategory = {
+      untracked: [...(yield* untrackedFiles)],
+      generated: [] as Array<string>,
+      declarations: [] as Array<string>,
+      env: [] as Array<string>,
+    };
+    for (const file of ignored) {
+      byCategory[classifyIgnoredInput(file)].push(file);
+    }
+    const categories: InputCategoryDigests = {
+      tracked,
+      untracked: yield* hashFiles(byCategory.untracked),
+      generated: yield* hashFiles(byCategory.generated),
+      declarations: yield* hashFiles(byCategory.declarations),
+      env: yield* hashFiles(byCategory.env),
+      install: yield* hashFiles(["bun.lock"]),
+    };
+    const keyHash = NodeCrypto.createHash("sha256");
+    // CI changes test behavior (vite.config.ts rejects .only under CI).
+    keyHash.update(`${process.version}\0${base}\0${ci}\0`);
+    for (const category of Object.keys(INPUT_CATEGORY_LABELS) as ReadonlyArray<InputCategory>) {
+      keyHash.update(`${category}:${categories[category]}\0`);
+    }
+    return { key: keyHash.digest("hex"), categories };
+  });
+  let snapshot = yield* inputSnapshot;
   const cachePath = inRoot("node_modules/.cache/check-changed.json");
   // A missing or unreadable cache is a miss, never a failure.
   const cached = yield* fs
     .readFileString(cachePath)
     .pipe(Effect.flatMap(decodeCacheEntry), Effect.option);
-  if (Option.isSome(cached) && cached.value.key === key) {
+  if (Option.isSome(cached) && cached.value.key === snapshot.key) {
     yield* Console.log("Nothing changed since the last passing run.\n");
     for (const line of cached.value.summary) yield* Console.log(line);
+    yield* Console.log("  cache: hit");
     return true;
+  }
+
+  // Output is piped, so keep the colors a terminal would get.
+  const env = process.stdout.isTTY ? { FORCE_COLOR: "1" } : {};
+  const vp = (args: ReadonlyArray<string>, cwd = root) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const [command, commandArgs] = vitePlusCommand(args, platform);
+        const handle = yield* spawner.spawn(
+          ChildProcess.make(command, commandArgs, {
+            cwd,
+            env,
+            extendEnv: true,
+            forceKillAfter: "5 seconds",
+          }),
+        );
+        const [output, exitCode] = yield* Effect.all(
+          [Stream.mkString(Stream.decodeText(handle.all)), handle.exitCode],
+          { concurrency: 2 },
+        );
+        return { ok: exitCode === 0, output };
+      }),
+    ).pipe(Effect.catch((error) => Effect.succeed({ ok: false, output: error.message })));
+  const command = (name: string, args: ReadonlyArray<string>) => ({ name, run: vp(args) });
+
+  // Format changed files before taking the cache baseline and building the check plan so any
+  // concurrent edit during formatting is still checked by every step before caching.
+  let preResults: Array<{
+    readonly name: string;
+    readonly outcome: Outcome;
+    readonly time: string;
+  }> = [];
+  if (input.format) {
+    const initialPresent = yield* Effect.filter(files, (file) => fs.exists(inRoot(file)));
+    if (initialPresent.length > 0) {
+      const formatted = yield* runSteps(
+        [command("format", ["fmt", "--no-error-on-unmatched-pattern", ...initialPresent])],
+        { concurrency: 1, timeoutSeconds, compact: input.compact },
+      );
+      if (formatted.every((result) => result.outcome === "pass")) {
+        snapshot = yield* inputSnapshot;
+        files = yield* listChangedFiles;
+        if (files.length === 0) {
+          yield* Console.log(`check:changed: no changes since ${base.slice(0, 12)} (${ref}).`);
+          return true;
+        }
+      } else {
+        preResults = [...formatted];
+      }
+    }
   }
 
   const present = yield* Effect.filter(files, (file) => fs.exists(inRoot(file)));
@@ -525,7 +514,9 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     const dir = path.dirname(file);
     const prefix = `${path.basename(file).replace(CODE, "")}.`;
     for (const entry of yield* fs.readDirectory(inRoot(dir))) {
-      if (entry.startsWith(prefix) && TEST.test(entry)) tests.add(path.join(dir, entry));
+      if (entry.startsWith(prefix) && TEST.test(entry)) {
+        tests.add(path.join(dir, entry).replaceAll("\\", "/"));
+      }
     }
   }
   for (const test of docReaderTests(files)) tests.add(test);
@@ -585,45 +576,6 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
       path.basename(file) === "package.json",
   );
 
-  // Output is piped, so keep the colors a terminal would get.
-  const env = process.stdout.isTTY ? { FORCE_COLOR: "1" } : {};
-  const vp = (args: ReadonlyArray<string>, cwd = root) =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const [command, commandArgs] = vitePlusCommand(args, platform);
-        const handle = yield* spawner.spawn(
-          ChildProcess.make(command, commandArgs, {
-            cwd,
-            env,
-            extendEnv: true,
-            forceKillAfter: "5 seconds",
-          }),
-        );
-        const [output, exit] = yield* Effect.all(
-          [
-            Stream.mkString(Stream.decodeText(handle.all)),
-            handle.exitCode.pipe(
-              Effect.map((exitCode) => ({ _tag: "exited" as const, exitCode: Number(exitCode) })),
-              Effect.catch((error) => {
-                const signal = extractSignal(error);
-                return signal
-                  ? Effect.succeed({ _tag: "signaled" as const, signal })
-                  : Effect.fail(error);
-              }),
-            ),
-          ],
-          { concurrency: 2 },
-        );
-        return exit._tag === "exited"
-          ? { ok: exit.exitCode === 0, exitCode: exit.exitCode, output }
-          : { ok: false, signal: exit.signal, output };
-      }),
-    ).pipe(
-      Effect.catch((error) =>
-        Effect.succeed<TypecheckRunResult>({ ok: false, output: error.message }),
-      ),
-    );
-
   // Resolve without the lockfile in a temp copy to preserve the working tree and lockfile.
   // Copy mobile modules too: they are file: dependencies, not workspace packages.
   // Cached registry metadata limits this to patches stranded by local changes, not registry drift.
@@ -666,44 +618,52 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     "packages/issue-tracker-linear",
     "packages/source-control-github",
   ].filter((dir) => files.some((file) => file.startsWith(`${dir}/`)));
-  const filters = (names: ReadonlyArray<string>) => names.flatMap((name) => ["--filter", name]);
-  const typecheckWorkers = Math.min(concurrency, affected.length);
-  const command = (name: string, args: ReadonlyArray<string>) => ({ name, run: vp(args) });
+  // CI's Lint job checks the GT catalogs, which gt generates from these apps and the
+  // packages they depend on.
+  const runI18n = ["@t3tools/desktop", "@t3tools/mobile", "@t3tools/web"].some((app) =>
+    affected.includes(app),
+  );
+  // The affected packages include dependents, so a change is checked against its callers too.
+  // A change that affects every package checks the whole workspace, root files included.
+  const affectedDirs = packages.filter((pkg) => affected.includes(pkg.name)).map((pkg) => pkg.dir);
+  const checkPaths =
+    affectedDirs.length === packages.length
+      ? []
+      : [
+          ...affectedDirs,
+          ...code.filter((file) => !affectedDirs.some((dir) => file.startsWith(`${dir}/`))),
+        ];
   const compilerFiles = compilerApps.reduce((count, app) => count + app.names.length, 0);
 
   const steps: Array<Step<never>> = [
     ...(runPatchCheck ? [{ name: "unused patches", run: checkPatches }] : []),
-    ...(present.length > 0
+    ...(preResults.length === 0 && present.length > 0
       ? [command("format", ["fmt", "--check", "--no-error-on-unmatched-pattern", ...present])]
       : []),
-    ...(code.length > 0
-      ? [command("lint", ["lint", "--no-error-on-unmatched-pattern", ...code])]
+    ...(code.length > 0 || affected.length > 0
+      ? [
+          {
+            // Lint rules, type errors and the Effect rules, which only this build of Oxlint has.
+            ...command("check", [
+              "exec",
+              "effect-tsgo",
+              "vp",
+              "check",
+              "--no-fmt",
+              "--no-error-on-unmatched-pattern",
+              ...checkPaths,
+            ]),
+            weight: concurrency,
+          },
+        ]
       : []),
     ...(runKnip ? [command("knip", ["run", "knip:check"])] : []),
     ...graphql.map((dir) =>
       command(`graphql (${dir})`, ["run", "--filter", `./${dir}`, "generate", "--check"]),
     ),
-    ...(affected.length > 0
-      ? [
-          {
-            // `effect-tsgo tsrs --noEmit` writes nothing another package reads, so dependency order
-            // only made dependents wait: --parallel cut a contracts change from 13 s to 9 s.
-            // `--verbose` prints per-task exit codes inline so killed workers are never silent
-            // and never race with concurrent `vp run` steps over `--last-details`.
-            name: `typecheck (${affected.length} packages)`,
-            run: vp([
-              "run",
-              "--verbose",
-              "--cache",
-              "--parallel",
-              "--concurrency-limit",
-              String(typecheckWorkers),
-              ...filters(affected),
-              "typecheck",
-            ]).pipe(Effect.map((result) => formatTypecheckResult(result, affected, concurrency))),
-            weight: typecheckWorkers,
-          },
-        ]
+    ...(runI18n ? [command("i18n", ["run", "i18n:check"])] : []),
+    ...(affected.includes("@t3tools/marketing")
+      ? [command("astro check", ["run", "--filter", "@t3tools/marketing", "typecheck"])]
       : []),
     // From the repo root, the root vite.config.ts hands each file to its package's config.
     ...(vitestTests.length > 0
@@ -745,12 +705,14 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
       : []),
   ];
 
-  const results = yield* runSteps(steps, { concurrency, timeoutSeconds });
+  const results = [
+    ...preResults,
+    ...(yield* runSteps(steps, { concurrency, timeoutSeconds, compact: input.compact })),
+  ];
 
   const summary = ["check:changed summary"];
   for (const result of results) {
     summary.push(`  ${result.outcome}  ${result.name}  ${result.time}`);
-    if (result.summaryNote) summary.push(`  ${result.summaryNote}`);
   }
   if (results.some((result) => result.outcome === "TIMEOUT")) {
     summary.push(
@@ -771,17 +733,26 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   yield* Console.log(`\n${summary.join("\n")}`);
 
   if (results.some((result) => result.outcome !== "pass")) return false;
-  if ((yield* inputKey) !== key) {
-    yield* Console.log("  pass not cached: files changed during the run");
+  // Recompute after a passing run so edits made during it are never cached as passing.
+  const after = yield* inputSnapshot;
+  if (after.key !== snapshot.key) {
+    const changed = changedInputCategories(snapshot.categories, after.categories);
+    yield* Console.log(`  pass not cached: ${changed.join(", ")} changed during the run`);
     return true;
   }
   // Write then rename, so a concurrent run never reads half a file.
   const temp = `${cachePath}.${process.pid}`;
-  yield* Effect.gen(function* () {
+  const cachedOk = yield* Effect.gen(function* () {
     yield* fs.makeDirectory(path.dirname(cachePath), { recursive: true });
-    yield* fs.writeFileString(temp, yield* encodeCacheEntry({ key, summary }));
+    yield* fs.writeFileString(temp, yield* encodeCacheEntry({ key: snapshot.key, summary }));
     yield* fs.rename(temp, cachePath);
-  }).pipe(Effect.catch((error) => Console.warn(`  pass not cached: ${error.message}`)));
+    return true;
+  }).pipe(
+    Effect.catch((error) =>
+      Console.warn(`  pass not cached: ${error.message}`).pipe(Effect.as(false)),
+    ),
+  );
+  if (cachedOk) yield* Console.log("  cache: updated");
   return true;
 });
 
@@ -803,6 +774,18 @@ export const checkChangedCommand = Command.make(
         "Seconds before a step is killed; also CHECK_CHANGED_TIMEOUT. Defaults to 900.",
       ),
       Flag.optional,
+    ),
+    compact: Flag.Boolean("compact").pipe(
+      Flag.withDescription(
+        "Print step output only for failing or timed-out steps, plus the summary and cache status.",
+      ),
+      Flag.withDefault(false),
+    ),
+    format: Flag.Boolean("format").pipe(
+      Flag.withDescription(
+        "Format changed files before running checks (opt-in; default is read-only).",
+      ),
+      Flag.withDefault(false),
     ),
   },
   (input) =>

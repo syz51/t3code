@@ -7,7 +7,7 @@ Connect external agents (Claude Code or Codex in your terminal, ChatGPT, or any 
 Open the command palette (`Cmd/Ctrl+K`) and run **Use T3 Code in another app (MCP)** (or open **Settings → Sharing & access**), pick your app, and follow the prompts.
 
 - Cloud assistants (like ChatGPT or Claude) require **T3 Connect** enabled on the environment.
-- To also reach other machines through the same connection, enable **Settings → Labs → Linked environments** and [link them](./remote-access.md#link-another-environment).
+- To also reach other machines through the same connection, [link them](./remote-access.md#link-another-environment).
 - To copy the raw MCP endpoint (`https://<environment-address>/mcp`) of the machine you are on, use **MCP URL** in **Settings → Sharing & access**: it is the T3 Connect address when the tunnel is on, otherwise a `localhost` or `https://` address. For a saved remote environment, open its menu in **Settings → Environments → Copy MCP URL**. OAuth requires `https://` or `localhost` (plain `http://` LAN/Tailscale addresses cannot complete OAuth).
 
 ### CLI clients and ChatGPT
@@ -48,6 +48,7 @@ On the server machine itself, drive threads directly without OAuth:
 id=$(t3 thread start . "Find why the tests are slow")
 t3 thread send "$id" "Now fix it" --wait
 t3 thread show "$id"
+t3 thread configure "$id" --provider codex --model gpt-5.5
 t3 thread interrupt "$id"
 t3 thread archive "$id"
 t3 thread unarchive "$id"
@@ -59,3 +60,5 @@ t3 thread list
 - `delete` permanently removes a thread only when it is already archived, has no active or queued run, and has no linked open pull request. Any git worktree on disk is left untouched.
 - `send` defaults to `--mode queue` (starts an idle thread or queues the next turn). Pass `--mode auto` to steer a running turn (or start/queue otherwise), `--mode steer` to steer a running turn mid-flight, or `--mode restart` to interrupt and restart a running turn.
 - `--wait` prints the reply and exits `1` on failure/stop or `2` when waiting for user input. Add `--json` for structured output including the thread ID.
+- `t3 thread configure` prints a thread's provider and model. With `--provider` and `--model` (and `--option`), it saves them right away, as the `t3_thread_configure` tool does. A running turn keeps its model, and the next turn uses the new one. A running turn blocks a provider change.
+- `t3 thread list` shows a thread that asked a question as `needs input`. `t3 thread send` answers that question instead of queuing a new turn.

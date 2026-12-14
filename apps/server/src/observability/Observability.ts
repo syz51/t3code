@@ -5,7 +5,6 @@ import * as SharedObservability from "@t3tools/shared/observability";
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as LogLevel from "effect/LogLevel";
 import * as Path from "effect/Path";
 import * as References from "effect/References";
 import * as Tracer from "effect/Tracer";
@@ -67,10 +66,8 @@ export const layer = Layer.unwrap(
                 resource,
               }).pipe(Effect.provide(OtlpExportFailures.layer("traces")));
 
-        const sampleFastLocalSpans =
-          config.traceTimingEnabled &&
-          LogLevel.isGreaterThanOrEqualTo(config.traceMinLevel, "Info");
-        const localMinSpanDurationMs = sampleFastLocalSpans
+        const sampleRoutineSpans = ServerConfig.sampleRoutineSpans(config);
+        const localMinSpanDurationMs = sampleRoutineSpans
           ? Math.max(0, config.traceMinSpanDurationMs)
           : 0;
 
@@ -98,7 +95,10 @@ export const layer = Layer.unwrap(
         return Layer.mergeAll(
           Layer.succeed(Tracer.Tracer, stallTraceCapture.tracer),
           Layer.succeed(StallTraceCapture.StallTraceCapture, stallTraceCapture.service),
-          BrowserTraceCollector.layer(sink, { minSpanDurationMs: localMinSpanDurationMs }),
+          BrowserTraceCollector.layer(sink, {
+            sampleRoutineSpans: localMinSpanDurationMs > 0,
+            minSpanDurationMs: localMinSpanDurationMs,
+          }),
         );
       }),
     ).pipe(Layer.provide(OtlpExporter.layerFlusher), Layer.provideMerge(layerSerialization));
