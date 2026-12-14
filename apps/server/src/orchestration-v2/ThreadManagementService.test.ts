@@ -697,7 +697,12 @@ it.effect(
 );
 
 it.effect.each([
-  { label: "an unarchived thread", archived: false, prState: null, reason: "not_archived" as const },
+  {
+    label: "an unarchived thread",
+    archived: false,
+    prState: null,
+    reason: "not_archived" as const,
+  },
   {
     label: "an archived thread with an open linked PR",
     archived: true,
@@ -873,6 +878,11 @@ it.effect(
         type: "thread.archive",
         commandId: CommandId.make("command:delete-cascade:archive-parent"),
         threadId: parentId,
+      });
+      yield* threads.dispatch({
+        type: "thread.unarchive",
+        commandId: CommandId.make("command:delete-cascade:unarchive-child"),
+        threadId: childId,
       });
 
       const unarchivedError = yield* threads

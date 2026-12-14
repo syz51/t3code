@@ -5196,6 +5196,7 @@ describe("OrchestratorMcpService thread stop", () => {
                 return { ...parentProjection, subagents };
               }),
             delegatedTaskResultPending: () => Effect.succeed(false),
+            findAppOwnedTaskThreadId: () => Effect.succeed(null),
           }),
           ServerSettings.layerTest(),
           Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),

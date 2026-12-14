@@ -38,6 +38,44 @@ import * as PreviewAutomationBroker from "../../PreviewAutomationBroker.ts";
 import { claimPreviewRecording, layerStandard } from "./handlers.ts";
 import { PreviewStandardToolkit } from "./tools.ts";
 
+const emptySecretResolverLayer = SecretResolver.layer({
+  drivers: [],
+  secretProviders: Effect.succeed({}),
+}).pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+
+const makeInMemorySecretStoreLayer = (stored = new Map<string, Uint8Array>()) =>
+  Layer.succeed(
+    ServerSecretStore.ServerSecretStore,
+    ServerSecretStore.ServerSecretStore.of({
+      get: (name) => Effect.succeed(Option.fromNullishOr(stored.get(name))),
+      set: (name, value) => Effect.sync(() => void stored.set(name, value)),
+      create: (name, value) =>
+        stored.has(name)
+          ? Effect.fail(
+              new ServerSecretStore.SecretStorePersistError({
+                resource: name,
+                cause: new PlatformError.PlatformError(
+                  new PlatformError.SystemError({
+                    _tag: "AlreadyExists",
+                    module: "FileSystem",
+                    method: "open",
+                  }),
+                ),
+              } as never),
+            )
+          : Effect.sync(() => void stored.set(name, value)),
+      getOrCreateRandom: (name, bytes) =>
+        Effect.sync(() => {
+          const existing = stored.get(name);
+          if (existing) return existing;
+          const value = new Uint8Array(bytes).fill(9);
+          stored.set(name, value);
+          return value;
+        }),
+      remove: (name) => Effect.sync(() => void stored.delete(name)),
+    }),
+  );
+
 const withPreviewScope = flow(
   Effect.provideService(McpInvocationContext.McpInvocationContext, {
     environmentId: EnvironmentId.make("environment-1"),
@@ -52,11 +90,17 @@ const withPreviewScope = flow(
     issuedAt: 1,
   }),
   Effect.provide(
-    Layer.mergeAll(
-      PreviewAutomationBroker.layer,
-      liveThreadsLayer,
-      Layer.mock(SecretRequests.SecretRequests)({}),
-    ).pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+    Layer.mergeAll(PreviewAutomationBroker.layer, SecretRequests.layer).pipe(
+      Layer.provideMerge(liveThreadsLayer),
+      Layer.provide(
+        Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          makeInMemorySecretStoreLayer(),
+          emptySecretResolverLayer,
+        ),
+      ),
+    ),
   ),
 );
 
@@ -127,8 +171,8 @@ describe("preview_act secretRef", () => {
   const makeSecretLayer = () => {
     const stored = new Map<string, Uint8Array>();
     let secretStatus = "pending";
-    const threads = Layer.mock(ThreadManagementService.ThreadManagementService)({
-      getThreadShell: (id) =>
+    const threads = Layer.succeed(ThreadManagementService.ThreadManagementService, {
+      getThreadShell: (id: ThreadId) =>
         Effect.succeed({
           ...liveThreadShell(id),
           projectId: id === otherThreadId ? otherProjectId : projectId,
@@ -150,50 +194,23 @@ describe("preview_act secretRef", () => {
             },
           ],
         } as never),
-      dispatch: (command) =>
+      dispatch: (command: { readonly type: string; readonly secretStatus?: string }) =>
         Effect.sync(() => {
-          if (command.type === "secret_request.record" && secretStatus === "pending") {
+          if (
+            command.type === "secret_request.record" &&
+            secretStatus === "pending" &&
+            command.secretStatus !== undefined
+          ) {
             secretStatus = command.secretStatus;
           }
           return {} as never;
         }),
-    });
-    const secretStore = Layer.succeed(
-      ServerSecretStore.ServerSecretStore,
-      ServerSecretStore.ServerSecretStore.of({
-        get: (name) => Effect.succeed(Option.fromNullishOr(stored.get(name))),
-        set: (name, value) => Effect.sync(() => void stored.set(name, value)),
-        create: (name, value) =>
-          stored.has(name)
-            ? Effect.fail(
-                new ServerSecretStore.SecretStorePersistError({
-                  resource: name,
-                  cause: new PlatformError.PlatformError(
-                    new PlatformError.SystemError({
-                      _tag: "AlreadyExists",
-                      module: "FileSystem",
-                      method: "open",
-                    }),
-                  ),
-                } as never),
-              )
-            : Effect.sync(() => void stored.set(name, value)),
-        getOrCreateRandom: (name, bytes) =>
-          Effect.sync(() => {
-            const existing = stored.get(name);
-            if (existing) return existing;
-            const value = new Uint8Array(bytes).fill(9);
-            stored.set(name, value);
-            return value;
-          }),
-        remove: (name) => Effect.sync(() => void stored.delete(name)),
-      }),
-    );
+    } as unknown as ThreadManagementService.ThreadManagementService["Service"]);
     const base = Layer.mergeAll(
       NodeServices.layer,
       NodeCrypto.layer,
-      secretStore,
-      Layer.mock(SecretResolver.SecretResolver)({}),
+      makeInMemorySecretStoreLayer(stored),
+      emptySecretResolverLayer,
     );
     return Layer.mergeAll(PreviewAutomationBroker.layer, SecretRequests.layer).pipe(
       Layer.provideMerge(threads),

@@ -228,7 +228,8 @@ export function makeAntigravityAcpAdapterFlavor(
             ...(profileMcpLogFile === undefined ? {} : { profileMcpLogFile }),
             clientFileReads: true,
             sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
-            skipPermissions: antigravityUsesSkipPermissions(input.runtimePolicy),
+            skipPermissions:
+              input.runtimePolicy != null && antigravityUsesSkipPermissions(input.runtimePolicy),
           }),
         )
         .pipe(Effect.provideService(Scope.Scope, scope));

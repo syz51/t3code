@@ -38,12 +38,15 @@ const failedRun = (id: string, continuationOf?: RunId) => ({
   ...(continuationOf === undefined ? {} : { restartContinuationOfRunId: continuationOf }),
 });
 
-const rateLimitError = (run: { readonly id: RunId }, failure: Record<string, unknown> = {}) => ({
+const rateLimitError = (
+  run: { readonly id: RunId; readonly rootNodeId: NodeId },
+  failure: Record<string, unknown> = {},
+) => ({
   id: `error:${run.id}`,
   type: "error",
   status: "failed",
   runId: run.id,
-  nodeId: undefined,
+  nodeId: run.rootNodeId,
   ordinal: 1,
   updatedAt: now,
   failure: {

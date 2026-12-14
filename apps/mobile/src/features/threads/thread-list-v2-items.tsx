@@ -1549,7 +1549,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       woke: !pendingSync && showsWoke,
       // Working and waiting rows show only an icon and a duration, so name them for speech.
       statusLabel:
-        pendingSync || statusLabel === null
+        pendingSync || statusLabel == null
           ? undefined
           : (statusLabel.label ??
             (status === "waiting"
@@ -3206,6 +3206,7 @@ export function ThreadRowLines(props: {
                   </View>
                   {renderItems(
                     shown.filter((token) => !isTextItem(token) && token.id !== "spacer"),
+                    isTitleLine,
                   )}
                 </>
               ) : (

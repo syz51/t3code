@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - edits workflow files; needs no install.
+// oxlint-disable effecttsgo/node-builtin-import -- edits workflow files; needs no install.
 // Fork-only: points upstream's workflows at runners the fork has. Run with
 // `bun scripts/fork-ci-runners.ts` after each upstream sync; docs/operations/fork.md explains when.
 import * as NodeFS from "node:fs";

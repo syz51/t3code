@@ -556,7 +556,7 @@ export function unshownFailedHubAccounts(
   presentations: LimitPresentations,
 ): ReadonlyMap<UsageLimitSourceAccount, string> {
   const resolveKey = limitAccountKeyResolver(presentations);
-  const shownRows = shownLimitRowKeys(presentations, resolveKey);
+  const shownRows = new Set(shownLimitRowKeys(presentations, resolveKey));
   const failed = new Map<UsageLimitSourceAccount, string>();
   for (const [environmentId, presentation] of presentations) {
     for (const source of presentation.serverConfig?.usageLimitSources ?? []) {

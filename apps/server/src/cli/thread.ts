@@ -524,7 +524,7 @@ const readTimeline = Effect.fn("cli.thread.readTimeline")(function* (
 });
 
 // After a reconnect, the provider's withdrawn draft can sort after the reply that replaced it.
-const isWithdrawnReply = (item: OrchestratorMcpThreadTimelineItem) =>
+const isWithdrawnReply = (item: OrchestratorMcpThreadReadToolItem) =>
   item.type === "assistant_message" && item.status === "cancelled" && item.text === "";
 
 /**

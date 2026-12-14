@@ -2419,7 +2419,9 @@ const make = Effect.gen(function* () {
       );
       return (
         subagentInterruptReason(childProjection, run) ??
-        interruptRequestItem?.message ??
+        (interruptRequestItem?.type === "run_interrupt_request"
+          ? interruptRequestItem.message
+          : undefined) ??
         (task.cancelledRunId === run.id ||
         (task.cancelledRunId !== undefined && run.id === taskResultRun?.id)
           ? "Cancelled by its parent."

@@ -2695,7 +2695,10 @@ describe("AntigravityAdapterV2 runtime mode ceiling", () => {
 
   it.effect("leaving Plan keeps the permission mode the thread has now", () =>
     Effect.gen(function* () {
-      const agy = yield* openAgyHarness({ runtimeMode: "full-access", interactionMode: "plan" });
+      const agy = yield* openAgyHarness({
+        runtimeMode: "auto-accept-edits",
+        interactionMode: "plan",
+      });
       yield* agy.thread.turn("proceed", {
         runtimePolicy: { runtimeMode: "approval-required", interactionMode: "default" },
       });
@@ -2842,13 +2845,13 @@ describe("AntigravityAdapterV2 session system prompt", () => {
         };
         yield* mcpSessions.set({ ...mcpSession, authorizationHeader: "Bearer opened-token" });
 
-        let resumedMcpServers: unknown;
+        let resumedHttpMcpServers: unknown;
         const agy = yield* openAgyHarness({
           instanceId,
           threadId,
           runtime: {
             onResumeSession: (id, options) => {
-              resumedMcpServers = options?.mcpServers;
+              resumedHttpMcpServers = options?.httpMcpServers;
               return Effect.succeed(agyStartResult(id));
             },
           },
@@ -2856,7 +2859,7 @@ describe("AntigravityAdapterV2 session system prompt", () => {
         yield* mcpSessions.set({ ...mcpSession, authorizationHeader: "Bearer rotated-token" });
         yield* agy.harness.session.resumeThread({
           providerThread: {
-            ...agy.thread.providerThread,
+            ...agy.thread.currentProviderThread(),
             nativeThreadRef: {
               driver: ProviderDriverKind.make("antigravity"),
               nativeId: "mock-session-2",
@@ -2877,10 +2880,10 @@ describe("AntigravityAdapterV2 session system prompt", () => {
           },
         ];
         assert.deepEqual(
-          agy.controller().attachedInput().mcpServers,
+          agy.controller().attachedInput().httpMcpServers,
           expectedHttpServer("Bearer opened-token"),
         );
-        assert.deepEqual(resumedMcpServers, expectedHttpServer("Bearer rotated-token"));
+        assert.deepEqual(resumedHttpMcpServers, expectedHttpServer("Bearer rotated-token"));
       }).pipe(Effect.provide(layerSession)),
   );
 
@@ -2943,8 +2946,7 @@ describe("AntigravityAdapterV2 session system prompt", () => {
       const planItem = agy.harness
         .events()
         .find(
-          (event) =>
-            event.type === "turn_item.updated" && event.turnItem.type === "proposed_plan",
+          (event) => event.type === "turn_item.updated" && event.turnItem.type === "proposed_plan",
         );
       assert.isDefined(planItem);
       if (planItem?.type === "turn_item.updated" && planItem.turnItem.type === "proposed_plan") {
@@ -3350,7 +3352,7 @@ describe("AntigravityAdapterV2 fork behavior", () => {
         assert.strictEqual(form?.questions.length, 1);
         assert.strictEqual(form?.questions[0]?.question, "Deploy target?");
         assert.notStrictEqual(form?.questions[0]?.allowCustomAnswer, false);
-        assert.deepEqual(form?.respond({ q1: "2" }), {
+        assert.deepEqual(form?.respond({ q1: "Production" }), {
           action: "accept",
           content: { q1: "2" },
         });
@@ -3387,15 +3389,16 @@ describe("AntigravityAdapterV2 fork behavior", () => {
 
         // First call fails resume so ProviderTurnStartService triggers portable context handoff.
         const freshThread = yield* agy.harness.ensureThread();
-        assert.isNotNull(freshThread.providerThread.nativeThreadRef?.nativeId);
-        assert.notEqual(freshThread.providerThread.nativeThreadRef?.nativeId, prunedSessionId);
+        const freshProviderThread = freshThread.currentProviderThread();
+        assert.isNotNull(freshProviderThread.nativeThreadRef?.nativeId);
+        assert.notEqual(freshProviderThread.nativeThreadRef?.nativeId, prunedSessionId);
         // Never spawned a doomed runtime for the pruned session ID.
         assert.deepEqual(requestedResumeIds, [undefined]);
 
         const resumeFailure = yield* agy.harness.session
           .resumeThread({
             providerThread: {
-              ...freshThread.providerThread,
+              ...freshProviderThread,
               id: ProviderThreadId.make("pt-pruned-reopen"),
               nativeThreadRef: {
                 driver: ProviderDriverKind.make("antigravity"),

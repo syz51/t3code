@@ -10245,11 +10245,13 @@ describe("ClaudeAdapterV2 subagents, workflows & native goals", () => {
         yield* h.awaitTerminal(1);
 
         assert.deepEqual(
-          h.harness.eventsOf("turn_item.updated").flatMap((event) =>
-            event.turnItem.type === "assistant_message"
-              ? [[event.turnItem.text, event.turnItem.workingDirectory]]
-              : [],
-          ),
+          h.harness
+            .eventsOf("turn_item.updated")
+            .flatMap((event) =>
+              event.turnItem.type === "assistant_message"
+                ? [[event.turnItem.text, event.turnItem.workingDirectory]]
+                : [],
+            ),
           [
             ["Resumed.", worktreePath],
             ["Back.", undefined],
@@ -10303,15 +10305,12 @@ describe("ClaudeAdapterV2 subagents, workflows & native goals", () => {
         yield* h.awaitTerminal(1);
         assert.isFalse(yield* h.hasUndeliveredWake);
 
-        yield* h.claude.emitAndWait(wakeNotification);
+        yield* h.claude.emitAll([wakeNotification, wakeTurnInit, wakeAssistant]);
         const offer = yield* h.awaitContinuation(1);
         assert.isTrue(yield* h.hasUndeliveredWake);
 
         yield* offer.onRunEndedWithoutStarting!();
-        assert.isFalse(
-          yield* h.hasUndeliveredWake,
-          "a cancelled wake must not pin the session",
-        );
+        assert.isFalse(yield* h.hasUndeliveredWake, "a cancelled wake must not pin the session");
       }).pipe(Effect.provide(layerAdapterTest)),
     );
   });

@@ -155,6 +155,12 @@ const consumeSecretRefForPreview = Effect.fn("PreviewToolkit.consumeSecretRef")(
   const scope = yield* McpInvocationContext.requireThreadMcpCapability("preview");
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const caller = yield* threads.getThreadShell(scope.thread.threadId).pipe(
+    Effect.tapError((cause) =>
+      Effect.logWarning("Failed to load calling thread for preview secretRef", {
+        threadId: scope.thread.threadId,
+        cause,
+      }),
+    ),
     Effect.mapError(
       () =>
         new OrchestratorMcpFailure({

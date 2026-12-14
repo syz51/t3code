@@ -3252,7 +3252,13 @@ export const make = Effect.gen(function* () {
     );
 
     // A head can have open PRs into several bases; only one into the requested base is this PR.
-    const existing = yield* findOpenPr(cwd, headContext, undefined, requestedBase, targetRepository);
+    const existing = yield* findOpenPr(
+      cwd,
+      headContext,
+      undefined,
+      requestedBase,
+      targetRepository,
+    );
     if (existing) {
       return {
         status: "opened_existing" as const,
@@ -3336,7 +3342,13 @@ export const make = Effect.gen(function* () {
       .pipe(Effect.ensuring(fileSystem.remove(bodyFile).pipe(Effect.ignore)));
 
     // The PR already exists at this point, so a failed lookup only loses its metadata.
-    const created = yield* findOpenPr(cwd, headContext, undefined, baseBranch, targetRepository).pipe(
+    const created = yield* findOpenPr(
+      cwd,
+      headContext,
+      undefined,
+      baseBranch,
+      targetRepository,
+    ).pipe(
       Effect.catch((error) =>
         Effect.logWarning("GitManager.runPrStep lookup after create failed", {
           provider: provider.kind,

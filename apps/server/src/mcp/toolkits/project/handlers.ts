@@ -587,8 +587,7 @@ const launchesThread = McpToolAccess.startsThreads(
               new OrchestratorMcpFailure({
                 code: "invalid_request",
                 message: `${error.message} No thread was created. ${
-                  input.workspaceStrategy === undefined &&
-                  error._tag === "ThreadLaunchBaseRefError"
+                  input.workspaceStrategy === undefined && error._tag === "ThreadLaunchBaseRefError"
                     ? "The project's new-thread setting chose this base. Pass workspaceStrategy {type:'root'} (CLI: --local) to run in the project folder."
                     : worktreeCheckHint(error, strategy)
                 }`,

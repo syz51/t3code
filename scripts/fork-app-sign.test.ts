@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Drives the macOS signing script against temporary keychains and bundles.
+// oxlint-disable effecttsgo/node-builtin-import -- Drives the macOS signing script against temporary keychains and bundles.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";

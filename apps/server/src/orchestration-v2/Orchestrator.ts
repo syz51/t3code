@@ -16831,7 +16831,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         DateTime.toEpochMillis(yield* DateTime.now) - DateTime.toEpochMillis(run.completedAt),
       ) < QUEUED_TURN_START_GRACE_MS &&
       !(yield* projectionStore.hasRunInterruptRequest(run.threadId, run.id)) &&
-      (yield* readContinuationStartRetry(run.threadId, run.id)) !== undefined
+      (yield* readContinuationStartRetry(run.threadId, run)) !== undefined
     );
   });
 

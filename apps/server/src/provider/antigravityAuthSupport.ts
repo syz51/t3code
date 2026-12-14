@@ -661,63 +661,63 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
   const windowsBrowserHelperScript =
     platform === "win32" ? renderWindowsBrowserHelperScript(runtimeExecutablePath) : undefined;
   yield* Effect.gen(function* () {
-    const preflightCommand =
-      platform === "win32" && hostPlatform === "win32"
-        ? yield* Effect.gen(function* () {
-            const preflightDir = yield* fs.makeTempDirectoryScoped({
-              prefix: "t3-antigravity-preflight-",
-            });
-            const preflightScriptPath = path.join(preflightDir, "browser-helper.ps1");
-            yield* fs.writeFileString(preflightScriptPath, windowsBrowserHelperScript!);
-            return ChildProcess.make(
-              windowsPowerShellExecutable,
-              [
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                preflightScriptPath.replaceAll("\\", "/"),
-                browserPreflightUrl,
-              ],
-              {
-                env: {
-                  SystemRoot: resolveWindowsRoot(baseEnv),
-                  ...environment,
-                  TEMP: preflightDir,
-                  TMP: preflightDir,
-                },
-                extendEnv: false,
-                shell: false,
-              },
-            );
-          })
-        : platform === "win32"
-          ? ChildProcess.make(
-              helperExecutable,
-              ["-e", browserHelperSource, "--", browserPreflightUrl],
-              {
-                env: { ...environment, ELECTRON_RUN_AS_NODE: "1" },
-                extendEnv: false,
-                shell: false,
-              },
-            )
-          : ChildProcess.make(
-              "/usr/bin/env",
-              [
-                "ELECTRON_RUN_AS_NODE=1",
-                helperExecutable,
-                "-e",
-                browserHelperSource,
-                "--",
-                browserPreflightUrl,
-              ],
-              {
-                env: environment,
-                extendEnv: false,
-                shell: false,
-              },
-            );
+    let preflightCommand: ChildProcess.Command;
+    if (platform === "win32" && hostPlatform === "win32") {
+      const preflightDir = yield* fs.makeTempDirectoryScoped({
+        prefix: "t3-antigravity-preflight-",
+      });
+      const preflightScriptPath = path.join(preflightDir, "browser-helper.ps1");
+      yield* fs.writeFileString(preflightScriptPath, windowsBrowserHelperScript!);
+      preflightCommand = ChildProcess.make(
+        windowsPowerShellExecutable,
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-File",
+          preflightScriptPath.replaceAll("\\", "/"),
+          browserPreflightUrl,
+        ],
+        {
+          env: {
+            SystemRoot: resolveWindowsRoot(baseEnv),
+            ...environment,
+            TEMP: preflightDir,
+            TMP: preflightDir,
+          },
+          extendEnv: false,
+          shell: false,
+        },
+      );
+    } else if (platform === "win32") {
+      preflightCommand = ChildProcess.make(
+        helperExecutable,
+        ["-e", browserHelperSource, "--", browserPreflightUrl],
+        {
+          env: { ...environment, ELECTRON_RUN_AS_NODE: "1" },
+          extendEnv: false,
+          shell: false,
+        },
+      );
+    } else {
+      preflightCommand = ChildProcess.make(
+        "/usr/bin/env",
+        [
+          "ELECTRON_RUN_AS_NODE=1",
+          helperExecutable,
+          "-e",
+          browserHelperSource,
+          "--",
+          browserPreflightUrl,
+        ],
+        {
+          env: environment,
+          extendEnv: false,
+          shell: false,
+        },
+      );
+    }
     const child = yield* spawner.spawn(preflightCommand);
     const [stdout, stderr, exitCode] = yield* Effect.all(
       [

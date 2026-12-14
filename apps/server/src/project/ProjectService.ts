@@ -289,10 +289,7 @@ export const make = Effect.gen(function* () {
     if (row.deletedAt === null) {
       const now = yield* Clock.currentTimeMillis;
       // A pending filesystem read can outlive the refresh interval and still hold a libuv worker.
-      if (
-        (folderSyncDue.get(row.projectId) ?? 0) <= now &&
-        !scanningRoots.has(row.workspaceRoot)
-      ) {
+      if ((folderSyncDue.get(row.projectId) ?? 0) <= now && !scanningRoots.has(row.workspaceRoot)) {
         scanningRoots.add(row.workspaceRoot);
         folderSyncDue.set(row.projectId, now + FOLDER_SYNC_INTERVAL_MS);
         yield* syncFolders(row, now).pipe(

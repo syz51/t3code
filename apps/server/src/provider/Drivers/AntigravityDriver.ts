@@ -1103,11 +1103,12 @@ export const AntigravityDriver: ProviderDriver<
         .makeDirectory(directories.isolatedProfiles, { recursive: true, mode: 0o700 })
         .pipe(
           Effect.mapError(
-            () =>
+            (cause) =>
               new ProviderSetupError({
                 instanceId,
                 operation: "start",
                 detail,
+                cause,
               }),
           ),
         );
@@ -1121,11 +1122,12 @@ export const AntigravityDriver: ProviderDriver<
         })
         .pipe(
           Effect.mapError(
-            () =>
+            (cause) =>
               new ProviderSetupError({
                 instanceId,
                 operation: "start",
                 detail,
+                cause,
               }),
           ),
         );

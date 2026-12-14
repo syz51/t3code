@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - runs on upstream's pnpm files before any install exists.
+// oxlint-disable effecttsgo/node-builtin-import -- runs on upstream's pnpm files before any install exists.
 // Fork-only: converts upstream's pnpm setup to bun. Run with `bun scripts/fork-convert-to-bun.ts`
 // after each upstream sync; docs/operations/fork.md explains when.
 import * as NodeChildProcess from "node:child_process";
