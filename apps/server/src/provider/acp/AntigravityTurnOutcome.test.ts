@@ -139,6 +139,19 @@ const reusable = (failure: OrchestrationV2ProviderFailure) =>
   ({ failure, threadDisposition: "reusable" }) as const;
 const failureOf = <A>(outcome: A | "completed") =>
   outcome === "completed" ? assert.fail("expected no completed outcome") : outcome;
+const protoVarint = (value: number) => {
+  const bytes: number[] = [];
+  let remaining = value;
+  do {
+    let byte = remaining & 0x7f;
+    remaining >>>= 7;
+    if (remaining > 0) byte |= 0x80;
+    bytes.push(byte);
+  } while (remaining > 0);
+  return Buffer.from(bytes);
+};
+const protoField = (field: number, body: Uint8Array) =>
+  Buffer.concat([protoVarint((field << 3) | 2), protoVarint(body.length), body]);
 
 describe("watchAntigravityPromptOutcome", () => {
   it.effect("fails only turns whose own steps end in an upstream error", () =>
@@ -548,19 +561,6 @@ describe("watchAntigravityPromptOutcome", () => {
         const sessionId = "b8c4a0d2-3d17-42b0-9a14-0e7d6c5b4a32";
         const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
         yield* fs.makeDirectory(conversations, { recursive: true });
-        const varint = (value: number) => {
-          const bytes: number[] = [];
-          let remaining = value;
-          do {
-            let byte = remaining & 0x7f;
-            remaining >>>= 7;
-            if (remaining > 0) byte |= 0x80;
-            bytes.push(byte);
-          } while (remaining > 0);
-          return Buffer.from(bytes);
-        };
-        const protoField = (field: number, body: Uint8Array) =>
-          Buffer.concat([varint((field << 3) | 2), varint(body.length), body]);
         const finalPlannerPayload = protoField(20, protoField(1, Buffer.from("All done.")));
         const toolCallPlannerPayload = protoField(
           20,
@@ -623,19 +623,6 @@ describe("watchAntigravityPromptOutcome", () => {
         const sessionId = "d2e6c9a4-8f3b-4c51-9127-7b9d4c2a1e55";
         const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
         yield* fs.makeDirectory(conversations, { recursive: true });
-        const varint = (value: number) => {
-          const bytes: number[] = [];
-          let remaining = value;
-          do {
-            let byte = remaining & 0x7f;
-            remaining >>>= 7;
-            if (remaining > 0) byte |= 0x80;
-            bytes.push(byte);
-          } while (remaining > 0);
-          return Buffer.from(bytes);
-        };
-        const protoField = (field: number, body: Uint8Array) =>
-          Buffer.concat([varint((field << 3) | 2), varint(body.length), body]);
         const plannerWithTools = (...toolNames: ReadonlyArray<string>) =>
           protoField(
             20,
@@ -808,6 +795,37 @@ describe("watchAntigravityPromptOutcome", () => {
         ]);
         assert.equal(signatureOutcome?.failure.code, "INVALID_THINKING_SIGNATURE");
         assert.equal(signatureOutcome?.threadDisposition, "broken");
+
+        // Non-canonical outer statuses are not shadowed by nested canonical statuses or stripped of word prefixes.
+        assert.deepEqual(
+          yield* runTurn([
+            [USER_INPUT, 3, 0, input],
+            [
+              ERROR_MESSAGE,
+              3,
+              0,
+              Buffer.from("CUSTOM_ERROR (code 400): upstream returned INTERNAL (code 500): failed"),
+            ],
+          ]),
+          reusable({
+            class: "provider_error",
+            message: "upstream returned INTERNAL (code 500): failed",
+            code: "CUSTOM_ERROR",
+            retryable: false,
+          }),
+        );
+        assert.deepEqual(
+          yield* runTurn([
+            [USER_INPUT, 3, 0, input],
+            [ERROR_MESSAGE, 3, 0, Buffer.from("MODEL_NOT_FOUND (code 404): unknown model")],
+          ]),
+          reusable({
+            class: "provider_error",
+            message: "unknown model",
+            code: "MODEL_NOT_FOUND",
+            retryable: false,
+          }),
+        );
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

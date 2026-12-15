@@ -37,12 +37,12 @@ const MAX_PLANNER_PAYLOAD_BYTES = 1024 * 1024;
 const API_ERROR =
   /Error (\d{3}), Message: ((?:(?!, Status: |Error \d{3}, Message: ).)+), Status: ([A-Z_]+|\d{3}[^,\n]*)/s;
 // Antigravity 1.5 with a Google account writes "STATUS (code NNN): message" inside a protobuf
-// string whose length varint (e.g. 0x42 = 'B' for a 66-byte message) or field tag can itself be
-// an uppercase ASCII byte immediately before STATUS. Match canonical google.rpc.Code names first
-// so protobuf framing bytes are never absorbed into the status code.
-const CANONICAL_STATUS_ERROR =
-  /(CANCELLED|UNKNOWN|INVALID_ARGUMENT|DEADLINE_EXCEEDED|NOT_FOUND|ALREADY_EXISTS|PERMISSION_DENIED|RESOURCE_EXHAUSTED|FAILED_PRECONDITION|ABORTED|OUT_OF_RANGE|UNIMPLEMENTED|INTERNAL|UNAVAILABLE|DATA_LOSS|UNAUTHENTICATED) \(code (\d{3})\): (\P{Cc}+)/u;
+// string whose length varint (e.g. 0x42 = 'B' for a 66-byte message, 0x5f = '_') or wire-type-2
+// field tag (0x42 'B', 0x4a 'J', 0x52 'R', 0x5a 'Z') can itself be an uppercase ASCII/underscore
+// byte immediately before STATUS.
 const STATUS_ERROR = /(?<![A-Z_])([A-Z_]+) \(code (\d{3})\): (\P{Cc}+)/u;
+const PROTO_FRAMED_CANONICAL_STATUS =
+  /^[BJRZ]?[A-Z_](CANCELLED|UNKNOWN|INVALID_ARGUMENT|DEADLINE_EXCEEDED|NOT_FOUND|ALREADY_EXISTS|PERMISSION_DENIED|RESOURCE_EXHAUSTED|FAILED_PRECONDITION|ABORTED|OUT_OF_RANGE|UNIMPLEMENTED|INTERNAL|UNAVAILABLE|DATA_LOSS|UNAUTHENTICATED)$/;
 // Newer Antigravity builds attach the HTTP JSON body (pretty-printed or compact) to the error step.
 const ERROR_JSON_START = /\{\s*"error"\s*:/g;
 const decodeVerificationError = Schema.decodeUnknownOption(
@@ -233,8 +233,10 @@ function resetAtFrom(text: string, now: DateTime.Utc | undefined): string | unde
 
 // Reorders STATUS_ERROR's groups to API_ERROR's: HTTP status, message, status name.
 function statusError(text: string) {
-  const match = CANONICAL_STATUS_ERROR.exec(text) ?? STATUS_ERROR.exec(text);
-  return match === null ? null : ([match[0], match[2], match[3], match[1]] as const);
+  const match = STATUS_ERROR.exec(text);
+  if (match === null) return null;
+  const status = PROTO_FRAMED_CANONICAL_STATUS.exec(match[1]!)?.[1] ?? match[1]!;
+  return [match[0], match[2], match[3], status] as const;
 }
 
 function balancedJsonObject(text: string, start: number): string | undefined {
