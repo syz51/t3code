@@ -231,6 +231,20 @@ export const antigravityPlannerStepHasToolCalls = safely((payload): boolean | un
   return messages(planner, PLANNER_TOOL_CALLS).length > 0;
 });
 
+/** Whether a protobuf `PLANNER_RESPONSE` step payload contains a tool call with the given name; `undefined` if unreadable. */
+export function antigravityPlannerStepHasToolCallNamed(
+  payload: Uint8Array,
+  toolName: string,
+): boolean | undefined {
+  try {
+    const planner = message(payload, STEP_PLANNER_RESPONSE);
+    if (planner === undefined) return undefined;
+    return messages(planner, PLANNER_TOOL_CALLS).some((call) => text(call, 2) === toolName);
+  } catch {
+    return undefined;
+  }
+}
+
 const plannerInvokeCallIds = safely((payload): ReadonlyArray<string> => {
   const planner = message(payload, STEP_PLANNER_RESPONSE);
   if (planner === undefined) return [];

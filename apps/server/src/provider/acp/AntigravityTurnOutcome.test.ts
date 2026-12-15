@@ -139,6 +139,19 @@ const reusable = (failure: OrchestrationV2ProviderFailure) =>
   ({ failure, threadDisposition: "reusable" }) as const;
 const failureOf = <A>(outcome: A | "completed") =>
   outcome === "completed" ? assert.fail("expected no completed outcome") : outcome;
+const protoVarint = (value: number) => {
+  const bytes: number[] = [];
+  let remaining = value;
+  do {
+    let byte = remaining & 0x7f;
+    remaining >>>= 7;
+    if (remaining > 0) byte |= 0x80;
+    bytes.push(byte);
+  } while (remaining > 0);
+  return Buffer.from(bytes);
+};
+const protoField = (field: number, body: Uint8Array) =>
+  Buffer.concat([protoVarint((field << 3) | 2), protoVarint(body.length), body]);
 
 describe("watchAntigravityPromptOutcome", () => {
   it.effect("fails only turns whose own steps end in an upstream error", () =>
@@ -548,19 +561,6 @@ describe("watchAntigravityPromptOutcome", () => {
         const sessionId = "b8c4a0d2-3d17-42b0-9a14-0e7d6c5b4a32";
         const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
         yield* fs.makeDirectory(conversations, { recursive: true });
-        const varint = (value: number) => {
-          const bytes: number[] = [];
-          let remaining = value;
-          do {
-            let byte = remaining & 0x7f;
-            remaining >>>= 7;
-            if (remaining > 0) byte |= 0x80;
-            bytes.push(byte);
-          } while (remaining > 0);
-          return Buffer.from(bytes);
-        };
-        const protoField = (field: number, body: Uint8Array) =>
-          Buffer.concat([varint((field << 3) | 2), varint(body.length), body]);
         const finalPlannerPayload = protoField(20, protoField(1, Buffer.from("All done.")));
         const toolCallPlannerPayload = protoField(
           20,
@@ -609,6 +609,222 @@ describe("watchAntigravityPromptOutcome", () => {
             [USER_INPUT, 3, 0, Buffer.from("Still thinking")],
             [PLANNER_RESPONSE, 2, 0, finalPlannerPayload],
           ]),
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "appends recovery guidance only when HTTP 400 INVALID_ARGUMENT immediately follows a failed call_mcp_tool planner step in the same prompt",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profileDirectory = yield* fs.makeTempDirectoryScoped();
+        const sessionId = "d2e6c9a4-8f3b-4c51-9127-7b9d4c2a1e55";
+        const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+        yield* fs.makeDirectory(conversations, { recursive: true });
+        const plannerWithTools = (...toolNames: ReadonlyArray<string>) =>
+          protoField(
+            20,
+            Buffer.concat([
+              protoField(1, Buffer.from("Launching tasks.")),
+              ...toolNames.map((name, index) =>
+                protoField(
+                  7,
+                  Buffer.concat([
+                    protoField(1, Buffer.from(`call_${index + 1}`)),
+                    protoField(2, Buffer.from(name)),
+                  ]),
+                ),
+              ),
+            ]),
+          );
+        const STATUS_INVALID_ARGUMENT_ERROR = Buffer.concat([
+          Buffer.from([0x12, 0x42]),
+          Buffer.from(
+            'INVALID_ARGUMENT (code 400): Request contains an invalid argument.\u001a\u0080\u0001HTTP 400\nSherlog: \nTraceID: 0x\nHeaders: \n\n{"error":{"code":400,"message":"Request contains an invalid argument.","status":"INVALID_ARGUMENT"}}',
+          ),
+        ]);
+        const EXPECTED_GUIDANCE =
+          "Request contains an invalid argument. This often happens when Gemini 4 Neon batches multiple large call_mcp_tool calls in one turn. Split batched call_mcp_tool calls to one per turn with concise plain-ASCII arguments instead of retrying verbatim.";
+        const EXPECTED_PLAIN = "Request contains an invalid argument.";
+
+        type FullStep = readonly [number, number | null, number | null, Uint8Array | null];
+        let nextIndex = 0;
+        const appendFullSteps = (steps: ReadonlyArray<FullStep>) => {
+          const database = new NodeSqlite.DatabaseSync(path.join(conversations, `${sessionId}.db`));
+          try {
+            database.exec(
+              "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+            );
+            const insert = database.prepare("INSERT INTO steps VALUES (?, ?, ?, ?, ?)");
+            for (const [type, status, format, payload] of steps) {
+              insert.run(nextIndex++, type, status, format, payload);
+            }
+          } finally {
+            database.close();
+          }
+        };
+        const runTurn = (steps: ReadonlyArray<FullStep>) =>
+          Effect.gen(function* () {
+            const check = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+            appendFullSteps(steps);
+            return failureOf(yield* check({ stopReason: "end_turn" }));
+          });
+
+        const input = Buffer.from("Launch three parallel tracks.");
+        const callMcpPlanner = plannerWithTools("call_mcp_tool");
+        const multiToolPlanner = plannerWithTools("read_file", "call_mcp_tool");
+        const otherToolPlanner = plannerWithTools("run_command");
+        const noToolPlanner = plannerWithTools();
+
+        // Matched: Antigravity 1.5 status format and classic format immediately after failed call_mcp_tool planner step.
+        for (const [errorPayloadBytes, plannerPayload] of [
+          [STATUS_INVALID_ARGUMENT_ERROR, callMcpPlanner],
+          [INVALID_ARGUMENT_ERROR, callMcpPlanner],
+          [STATUS_INVALID_ARGUMENT_ERROR, multiToolPlanner],
+        ] as const) {
+          assert.deepEqual(
+            yield* runTurn([
+              [USER_INPUT, 3, 0, input],
+              [PLANNER_RESPONSE, 7, 0, plannerPayload],
+              [ERROR_MESSAGE, 3, 0, errorPayloadBytes],
+            ]),
+            reusable({
+              class: "provider_error",
+              message: EXPECTED_GUIDANCE,
+              code: "INVALID_ARGUMENT",
+              retryable: false,
+            }),
+          );
+        }
+
+        // Unmatched: no preceding planner step, non-call_mcp_tool, no tool calls, non-status=7, non-format=0,
+        // intervening step, null/malformed/oversized payload all preserve the plain 400 error.
+        const malformedProtobuf = Buffer.from([
+          0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        ]);
+        const oversizedCallMcpPlanner = protoField(
+          20,
+          Buffer.concat([
+            protoField(1, Buffer.alloc(1024 * 1024 + 64, 0x61)),
+            protoField(
+              7,
+              Buffer.concat([
+                protoField(1, Buffer.from("call_big")),
+                protoField(2, Buffer.from("call_mcp_tool")),
+              ]),
+            ),
+          ]),
+        );
+        for (const steps of [
+          [
+            [USER_INPUT, 3, 0, input],
+            [ERROR_MESSAGE, 3, 0, STATUS_INVALID_ARGUMENT_ERROR],
+          ],
+          [
+            [USER_INPUT, 3, 0, input],
+            [PLANNER_RESPONSE, 7, 0, otherToolPlanner],
+            [ERROR_MESSAGE, 3, 0, STATUS_INVALID_ARGUMENT_ERROR],
+          ],
+          [
+            [USER_INPUT, 3, 0, input],
+            [PLANNER_RESPONSE, 7, 0, noToolPlanner],
+            [ERROR_MESSAGE, 3, 0, STATUS_INVALID_ARGUMENT_ERROR],
+          ],
+          [
+            [USER_INPUT, 3, 0, input],
+            [PLANNER_RESPONSE, 3, 0, callMcpPlanner],
+            [ERROR_MESSAGE, 3, 0, STATUS_INVALID_ARGUMENT_ERROR],
+          ],
+          [
+            [USER_INPUT, 3, 0, input],
+            [PLANNER_RESPONSE, 7, 1, callMcpPlanner],
+            [ERROR_MESSAGE, 3, 0, STATUS_INVALID_ARGUMENT_ERROR],
+          ],
+          [
+            [USER_INPUT, 3, 0, input],
+            [PLANNER_RESPONSE, 7, 0, callMcpPlanner],
+            [TOOL, 3, 0, Buffer.from("tool output")],
+            [ERROR_MESSAGE, 3, 0, STATUS_INVALID_ARGUMENT_ERROR],
+          ],
+          [
+            [USER_INPUT, 3, 0, input],
+            [PLANNER_RESPONSE, 7, 0, null],
+            [ERROR_MESSAGE, 3, 0, STATUS_INVALID_ARGUMENT_ERROR],
+          ],
+          [
+            [USER_INPUT, 3, 0, input],
+            [PLANNER_RESPONSE, 7, 0, malformedProtobuf],
+            [ERROR_MESSAGE, 3, 0, STATUS_INVALID_ARGUMENT_ERROR],
+          ],
+          [
+            [USER_INPUT, 3, 0, input],
+            [PLANNER_RESPONSE, 7, 0, oversizedCallMcpPlanner],
+            [ERROR_MESSAGE, 3, 0, STATUS_INVALID_ARGUMENT_ERROR],
+          ],
+        ] as ReadonlyArray<ReadonlyArray<FullStep>>) {
+          assert.deepEqual(
+            yield* runTurn(steps),
+            reusable({
+              class: "provider_error",
+              message: EXPECTED_PLAIN,
+              code: "INVALID_ARGUMENT",
+              retryable: false,
+            }),
+          );
+        }
+
+        // Unmatched: failed call_mcp_tool planner step belonged to the previous prompt (idx <= startIndex).
+        appendFullSteps([[PLANNER_RESPONSE, 7, 0, callMcpPlanner]]);
+        assert.deepEqual(
+          yield* runTurn([[ERROR_MESSAGE, 3, 0, STATUS_INVALID_ARGUMENT_ERROR]]),
+          reusable({
+            class: "provider_error",
+            message: EXPECTED_PLAIN,
+            code: "INVALID_ARGUMENT",
+            retryable: false,
+          }),
+        );
+
+        // Unmatched: INVALID_THINKING_SIGNATURE still breaks the thread even after a failed call_mcp_tool planner step.
+        const signatureOutcome = yield* runTurn([
+          [USER_INPUT, 3, 0, input],
+          [PLANNER_RESPONSE, 7, 0, callMcpPlanner],
+          [ERROR_MESSAGE, 3, 0, INVALID_SIGNATURE_ERROR],
+        ]);
+        assert.equal(signatureOutcome?.failure.code, "INVALID_THINKING_SIGNATURE");
+        assert.equal(signatureOutcome?.threadDisposition, "broken");
+
+        // Non-canonical outer statuses are not shadowed by nested canonical statuses or stripped of word prefixes.
+        assert.deepEqual(
+          yield* runTurn([
+            [USER_INPUT, 3, 0, input],
+            [
+              ERROR_MESSAGE,
+              3,
+              0,
+              Buffer.from("CUSTOM_ERROR (code 400): upstream returned INTERNAL (code 500): failed"),
+            ],
+          ]),
+          reusable({
+            class: "provider_error",
+            message: "upstream returned INTERNAL (code 500): failed",
+            code: "CUSTOM_ERROR",
+            retryable: false,
+          }),
+        );
+        assert.deepEqual(
+          yield* runTurn([
+            [USER_INPUT, 3, 0, input],
+            [ERROR_MESSAGE, 3, 0, Buffer.from("MODEL_NOT_FOUND (code 404): unknown model")],
+          ]),
+          reusable({
+            class: "provider_error",
+            message: "unknown model",
+            code: "MODEL_NOT_FOUND",
+            retryable: false,
+          }),
         );
       }).pipe(Effect.provide(NodeServices.layer)),
   );

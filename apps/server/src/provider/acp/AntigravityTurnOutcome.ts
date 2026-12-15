@@ -11,7 +11,10 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
-import { antigravityPlannerStepHasToolCalls } from "./AntigravityChildWork.ts";
+import {
+  antigravityPlannerStepHasToolCallNamed,
+  antigravityPlannerStepHasToolCalls,
+} from "./AntigravityChildWork.ts";
 import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
 
 // CORTEX_STEP_TYPE_ERROR_MESSAGE in the native trajectory.
@@ -20,6 +23,10 @@ const ERROR_STEP_TYPE = 17;
 const PLANNER_RESPONSE_STEP_TYPE = 15;
 // CORTEX_STEP_STATUS_DONE.
 const DONE_STEP_STATUS = 3;
+// CORTEX_STEP_STATUS_ERROR.
+const ERROR_STEP_STATUS = 7;
+const BATCHED_MCP_INVALID_ARGUMENT_GUIDANCE =
+  "This often happens when Gemini 4 Neon batches multiple large call_mcp_tool calls in one turn. Split batched call_mcp_tool calls to one per turn with concise plain-ASCII arguments instead of retrying verbatim.";
 // The harness error text leads the payload; a Go stack trace follows it.
 const MAX_ERROR_PAYLOAD_BYTES = 16_384;
 // Match AntigravityChildWork's per-step cap when inspecting a planner response for tool calls.
@@ -29,8 +36,13 @@ const MAX_PLANNER_PAYLOAD_BYTES = 1024 * 1024;
 // stops at the next error, so each start scans its own span and the match stays linear.
 const API_ERROR =
   /Error (\d{3}), Message: ((?:(?!, Status: |Error \d{3}, Message: ).)+), Status: ([A-Z_]+|\d{3}[^,\n]*)/s;
-// Antigravity 1.5 with a Google account writes "STATUS (code NNN): message".
+// Antigravity 1.5 with a Google account writes "STATUS (code NNN): message" inside a protobuf
+// string whose length varint (e.g. 0x42 = 'B' for a 66-byte message, 0x5f = '_') or wire-type-2
+// field tag (0x42 'B', 0x4a 'J', 0x52 'R', 0x5a 'Z') can itself be an uppercase ASCII/underscore
+// byte immediately before STATUS.
 const STATUS_ERROR = /(?<![A-Z_])([A-Z_]+) \(code (\d{3})\): (\P{Cc}+)/u;
+const PROTO_FRAMED_CANONICAL_STATUS =
+  /^[BJRZ]?[A-Z_](CANCELLED|UNKNOWN|INVALID_ARGUMENT|DEADLINE_EXCEEDED|NOT_FOUND|ALREADY_EXISTS|PERMISSION_DENIED|RESOURCE_EXHAUSTED|FAILED_PRECONDITION|ABORTED|OUT_OF_RANGE|UNIMPLEMENTED|INTERNAL|UNAVAILABLE|DATA_LOSS|UNAUTHENTICATED)$/;
 // Newer Antigravity builds attach the HTTP JSON body (pretty-printed or compact) to the error step.
 const ERROR_JSON_START = /\{\s*"error"\s*:/g;
 const decodeVerificationError = Schema.decodeUnknownOption(
@@ -94,6 +106,7 @@ interface LastStep {
   readonly payload: Uint8Array | null;
   readonly reachedModel: boolean;
   readonly plannerFinal: boolean;
+  readonly precededByFailedCallMcpTool: boolean;
 }
 
 class AntigravitySessionLogError extends Schema.TaggedError<AntigravitySessionLogError>()(
@@ -168,6 +181,28 @@ const lastStepAfter =
           antigravityPlannerStepHasToolCalls(full.payload) === false;
       }
     }
+    let precededByFailedCallMcpTool = false;
+    if (row.type === ERROR_STEP_TYPE && hasStatus && hasFormat && typeof row.idx === "number") {
+      const previous = database
+        .prepare(
+          `SELECT step_type AS type, status, step_format AS format,
+             CASE WHEN length(step_payload) <= ? THEN step_payload ELSE NULL END AS payload
+           FROM steps
+           WHERE idx > ? AND idx < ?
+           ORDER BY idx DESC
+           LIMIT 1`,
+        )
+        .get(MAX_PLANNER_PAYLOAD_BYTES, index, row.idx);
+      if (
+        previous?.type === PLANNER_RESPONSE_STEP_TYPE &&
+        previous.status === ERROR_STEP_STATUS &&
+        previous.format === 0 &&
+        previous.payload instanceof Uint8Array
+      ) {
+        precededByFailedCallMcpTool =
+          antigravityPlannerStepHasToolCallNamed(previous.payload, "call_mcp_tool") === true;
+      }
+    }
     const reachedModel =
       database
         .prepare("SELECT 1 FROM steps WHERE idx > ? AND step_type = ? LIMIT 1")
@@ -178,6 +213,7 @@ const lastStepAfter =
       payload: row.payload instanceof Uint8Array ? row.payload : null,
       reachedModel,
       plannerFinal,
+      precededByFailedCallMcpTool,
     };
   };
 
@@ -198,7 +234,9 @@ function resetAtFrom(text: string, now: DateTime.Utc | undefined): string | unde
 // Reorders STATUS_ERROR's groups to API_ERROR's: HTTP status, message, status name.
 function statusError(text: string) {
   const match = STATUS_ERROR.exec(text);
-  return match === null ? null : ([match[0], match[2], match[3], match[1]] as const);
+  if (match === null) return null;
+  const status = PROTO_FRAMED_CANONICAL_STATUS.exec(match[1]!)?.[1] ?? match[1]!;
+  return [match[0], match[2], match[3], status] as const;
 }
 
 function balancedJsonObject(text: string, start: number): string | undefined {
@@ -325,9 +363,16 @@ function turnFailure(
   const rateLimited = httpStatus === "429" || status === "RESOURCE_EXHAUSTED";
   // A 404 before the model answered is an unknown or unentitled model; after, a transient edge error.
   const transientNotFound = httpStatus === "404" && step?.reachedModel === true;
+  const batchedMcpInvalidArgument =
+    httpStatus === "400" &&
+    status === "INVALID_ARGUMENT" &&
+    step?.precededByFailedCallMcpTool === true;
+  const trimmedMessage = message!.trim();
   const failure = makeProviderFailure({
     class: rateLimited ? "usage_limit" : "provider_error",
-    message: message!.trim(),
+    message: batchedMcpInvalidArgument
+      ? `${trimmedMessage} ${BATCHED_MCP_INVALID_ARGUMENT_GUIDANCE}`
+      : trimmedMessage,
     code: status ?? null,
     retryable: rateLimited || transientNotFound || Number(httpStatus) >= 500,
     resetAt: resetAtFrom(text, now) ?? null,
