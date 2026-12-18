@@ -8,7 +8,10 @@ import * as Path from "effect/Path";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts";
 
-import { watchAntigravityPromptOutcome } from "./AntigravityTurnOutcome.ts";
+import {
+  readAntigravityActiveReply,
+  watchAntigravityPromptOutcome,
+} from "./AntigravityTurnOutcome.ts";
 
 const USER_INPUT = 14;
 const PLANNER_RESPONSE = 15;
@@ -827,5 +830,73 @@ describe("watchAntigravityPromptOutcome", () => {
           }),
         );
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("readAntigravityActiveReply distinguishes in-flight steps from terminal turns", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profileDirectory = yield* fs.makeTempDirectoryScoped({
+        prefix: "t3-agy-active-reply-",
+      });
+      const sessionId = "active-reply-session";
+      const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+      yield* fs.makeDirectory(conversations, { recursive: true });
+      const dbPath = path.join(conversations, `${sessionId}.db`);
+
+      assert.isFalse(yield* readAntigravityActiveReply({ profileDirectory, sessionId }));
+
+      const writeLatestStep = (step: readonly [number, number, number, Uint8Array | null]) => {
+        const db = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          db.exec(
+            "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+          );
+          db.exec("DELETE FROM steps");
+          db.prepare(
+            "INSERT INTO steps (idx, step_type, status, step_format, step_payload) VALUES (?, ?, ?, ?, ?)",
+          ).run(0, step[0], step[1], step[2], step[3]);
+        } finally {
+          db.close();
+        }
+      };
+
+      const GENERIC = 132;
+      const SYSTEM_MESSAGE = 101;
+      const plannerWithToolCall = protoField(
+        20,
+        Buffer.concat([
+          protoField(1, Buffer.from("Writing files.")),
+          protoField(7, protoField(1, Buffer.from("tc-01"))),
+        ]),
+      );
+      const finalPlanner = protoField(20, protoField(1, Buffer.from("done")));
+
+      for (const [step, expected] of [
+        [[PLANNER_RESPONSE, 1, 0, null], true],
+        [[PLANNER_RESPONSE, 2, 0, null], true],
+        [[PLANNER_RESPONSE, 4, 0, null], true],
+        [[PLANNER_RESPONSE, 3, 0, plannerWithToolCall], true],
+        [[GENERIC, 2, 0, null], true],
+        [[GENERIC, 3, 0, Buffer.from("Created file.")], true],
+        [[GENERIC, 7, 0, Buffer.from("exit 1")], true],
+        [[TOOL, 3, 0, Buffer.from("ok")], true],
+        [[USER_INPUT, 3, 0, Buffer.from("continue")], true],
+        [[PLANNER_RESPONSE, 0, 0, null], false],
+        [[PLANNER_RESPONSE, 3, 0, finalPlanner], false],
+        [[PLANNER_RESPONSE, 7, 0, null], false],
+        [[ERROR_MESSAGE, 0, 0, null], false],
+        [[ERROR_MESSAGE, 3, 0, INVALID_ARGUMENT_ERROR], false],
+        [[GENERIC, 0, 0, null], false],
+        [[GENERIC, 6, 0, null], false],
+        [[SYSTEM_MESSAGE, 0, 0, null], false],
+        [[SYSTEM_MESSAGE, 3, 0, Buffer.from("notice")], false],
+      ] as ReadonlyArray<
+        readonly [readonly [number, number, number, Uint8Array | null], boolean]
+      >) {
+        writeLatestStep(step);
+        assert.equal(yield* readAntigravityActiveReply({ profileDirectory, sessionId }), expected);
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

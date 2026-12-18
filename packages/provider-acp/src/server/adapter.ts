@@ -833,6 +833,12 @@ export interface AcpAdapterV2Flavor {
    * through `ACP_OPEN_REPLY_QUIET_LIMIT` instead of closing early.
    */
   readonly hasPendingReply?: (sessionId: string) => Effect.Effect<boolean>;
+  /**
+   * True while an open continuation reply is still actively generating or executing tools in the
+   * native session log. Checked when `ACP_OPEN_REPLY_QUIET_LIMIT` expires so slow replies are not
+   * finalized early as completed while still bounded by `promptInactivityTimeout`.
+   */
+  readonly hasActiveReply?: (sessionId: string) => Effect.Effect<boolean>;
   /** The model the agent ran the session's latest reply on, when ACP does not report it. */
   readonly executedModel?: (sessionId: string) => Effect.Effect<string | undefined>;
   readonly assertComplete?: Effect.Effect<void, EffectAcpErrors.AcpError>;
@@ -884,6 +890,8 @@ export interface AcpAdapterV2Flavor {
   readonly enablePostSettleContinuation?: AcpNegotiatedFlag;
   /** Background commands live in the agent process and die if idle release closes it. */
   readonly backgroundTasksEndWithProcess?: true;
+  /** Idle timeout before ProviderSessionManager releases this ACP runtime. */
+  readonly idleTimeoutMs?: number;
   /** A native request after prompt settlement starts a continuation before it is handled. */
   readonly wakeOnDetachedRequest?: boolean;
   /** Settle on native idle after the accepted user echo, only on negotiated ACP v2. */
@@ -7934,6 +7942,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                             // The agent goes on with its reply once the request is answered.
                             if (flavor.replyEndsWithUsageUpdate === true) {
                               context.replyOpen = true;
+                              context.lastProgressAt = yield* Clock.currentTimeMillis;
                               yield* cancelUnsettledReplyVerification(context);
                             }
                             context.steerBoundary?.onReplyResumed?.();
@@ -11305,6 +11314,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (hasDeferredBackgroundWork(context)) return;
           context.backgroundFinalizeGeneration += 1;
           const generation = context.backgroundFinalizeGeneration;
+          const runtimeGeneration = yield* Ref.get(runtimeCallbackGeneration);
           const replyOpen = context.replyOpen;
           const debounce = replyOpen ? ACP_OPEN_REPLY_QUIET_LIMIT : ACP_DEFERRED_FINALIZE_DEBOUNCE;
           yield* Effect.gen(function* () {
@@ -11316,14 +11326,88 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               !hasDeferredBackgroundWork(context);
             if (!stillCurrent()) return;
             const pendingReply =
-              !replyOpen && flavor.hasPendingReply !== undefined
+              flavor.hasPendingReply !== undefined
                 ? yield* flavor.hasPendingReply(context.nativeThreadId)
                 : false;
             if (!stillCurrent()) return;
-            if (pendingReply) {
-              context.replyOpen = true;
-              context.steerBoundary?.onReplyResumed?.();
-              yield* scheduleDeferredFinalize(context);
+            const activeReply =
+              !pendingReply && replyOpen && flavor.hasActiveReply !== undefined
+                ? yield* flavor.hasActiveReply(context.nativeThreadId)
+                : false;
+            if (!stillCurrent()) return;
+            if (pendingReply || activeReply) {
+              const now = yield* Clock.currentTimeMillis;
+              const openReplyCeilingReached =
+                replyOpen &&
+                (promptInactivityTimeoutMillis === undefined ||
+                  now - context.lastProgressAt >= promptInactivityTimeoutMillis);
+              if (!openReplyCeilingReached) {
+                context.replyOpen = true;
+                if (!replyOpen) {
+                  context.lastProgressAt = now;
+                  context.steerBoundary?.onReplyResumed?.();
+                }
+                yield* scheduleDeferredFinalize(context);
+                return;
+              }
+              if (promptInactivityTimeoutMillis !== undefined) {
+                const activity = yield* readPromptBackgroundActivity(context.nativeThreadId);
+                if (!stillCurrent()) return;
+                const previousTokens = context.lastBackgroundProgressTokens;
+                context.lastBackgroundProgressTokens = activity?.progressTokens;
+                const backgroundAdvanced =
+                  activity !== undefined &&
+                  (activity.holdsDeadline ||
+                    activity.progressTokens.some(
+                      (token) => previousTokens?.includes(token) !== true,
+                    ));
+                if (backgroundAdvanced || (yield* promptInactivityPaused(context))) {
+                  context.lastProgressAt = now;
+                  yield* scheduleDeferredFinalize(context);
+                  return;
+                }
+              }
+              const timeoutMillis =
+                promptInactivityTimeoutMillis ?? Duration.toMillis(ACP_OPEN_REPLY_QUIET_LIMIT);
+              const minutes = Math.max(1, Math.round(timeoutMillis / 60_000));
+              const retired = yield* runtimeTransitionPermit.withPermit(
+                Effect.gen(function* () {
+                  const transitioned = yield* runRuntimeCallbackAtGeneration(
+                    runtimeGeneration,
+                    Effect.gen(function* () {
+                      if (!stillCurrent()) return false;
+                      if ((yield* Ref.get(activeTurn)) !== context) return false;
+                      openAgentRequests.clear();
+                      yield* quarantineNativeTransportAtGeneration(runtimeGeneration);
+                      yield* advanceRuntimeCallbackGeneration;
+                      yield* requireRuntimeRestart;
+                      yield* cancelPendingRuntimeRequests();
+                      yield* terminalizeOpenForegroundTools(context, "failed");
+                      yield* finalizeTurn(
+                        context,
+                        "failed",
+                        makeProviderFailure({
+                          class: "provider_error",
+                          message: `${flavor.runtimeHarness ?? driver} sent nothing for ${minutes} ${minutes === 1 ? "minute" : "minutes"}, so T3 Code stopped the turn and restarted the agent. Send a message to continue.`,
+                        }),
+                      );
+                      return true;
+                    }),
+                  );
+                  if (!Option.contains(transitioned, true)) return false;
+                  if (runtimeScope !== undefined) {
+                    yield* Scope.close(runtimeScope, Exit.void).pipe(Effect.ignore);
+                  }
+                  return true;
+                }),
+              );
+              if (!retired) return;
+              yield* Effect.logWarning("orchestration-v2.acp-open-reply-inactive", {
+                driver,
+                providerSessionId: input.providerSessionId,
+                providerTurnId: context.providerTurnId,
+                timeoutMillis,
+              });
               return;
             }
             const status = context.promptSettledStatus ?? "completed";
@@ -12186,6 +12270,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     yield* schedulePostSettleHoldExpiry(context);
                     if (pendingReply || pendingSteerReply) {
                       context.replyOpen = true;
+                      context.lastProgressAt = yield* Clock.currentTimeMillis;
                       context.steerBoundary?.onReplyResumed?.();
                       if (pendingReply) yield* scheduleDeferredFinalize(context);
                     }
@@ -12545,7 +12630,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               unsettledReplyVerifyFiber: undefined,
               replyOpen: false,
               nativePromptId: undefined,
-              lastProgressAt: 0,
+              lastProgressAt: yield* Clock.currentTimeMillis,
               lastBackgroundProgressTokens: undefined,
               inactivityWatchdog: undefined,
               inactivityOutcomeCheck: undefined,
@@ -13226,6 +13311,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (carryover !== null && carryover.subagents.some(acpSubagentHasPendingBackgroundWork)) {
             return true;
           }
+          if (rootSessionId !== null && !(yield* Ref.get(runtimeRestartRequired))) {
+            if (
+              flavor.hasPendingReply !== undefined &&
+              (yield* flavor.hasPendingReply(rootSessionId))
+            ) {
+              return true;
+            }
+            if ((yield* readPromptBackgroundActivity(rootSessionId))?.holdsDeadline === true) {
+              return true;
+            }
+          }
           return false;
         });
         const sessionRuntime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
@@ -13251,6 +13347,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           ...(flavor.backgroundTasksEndWithProcess === true
             ? { backgroundTasksEndWithProcess: true as const }
             : {}),
+          ...(flavor.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: flavor.idleTimeoutMs }),
           // Root-subscription probe: only T3's own trailing transcript reads. Replacement checks
           // (includeSubagents) keep the session-wide answer they used before this probe existed.
           hasPendingBackgroundWorkForThread: (providerThread, options) =>
