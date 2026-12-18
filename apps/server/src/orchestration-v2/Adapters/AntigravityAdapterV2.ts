@@ -46,7 +46,10 @@ import {
   readAntigravitySubagentTranscript,
 } from "../../provider/acp/AntigravityChildWork.ts";
 import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
-import { watchAntigravityPromptOutcome } from "../../provider/acp/AntigravityTurnOutcome.ts";
+import {
+  readAntigravityActiveReply,
+  watchAntigravityPromptOutcome,
+} from "../../provider/acp/AntigravityTurnOutcome.ts";
 import {
   antigravityApprovalOptions,
   antigravityApprovalPresentation,
@@ -75,6 +78,8 @@ import {
 } from "@t3tools/provider-acp/server/adapter";
 
 const ANTIGRAVITY_PROVIDER = ProviderDriverKind.make("antigravity");
+// Reopening agy acp via session/resume drops process-bound state and injects a server-restart notice.
+const ANTIGRAVITY_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const isNativeAntigravitySessionId = Schema.is(Schema.String.check(Schema.isUUID(4)));
 
 const AntigravityProviderCapabilitiesV2 = {
@@ -377,6 +382,7 @@ export function makeAntigravityAcpAdapterFlavor(
     // reply and asks for permissions, and no prompt response ever ends that reply.
     enablePostSettleContinuation: true,
     backgroundTasksEndWithProcess: true,
+    idleTimeoutMs: ANTIGRAVITY_IDLE_TIMEOUT_MS,
     deferFinalizeForBackgroundWork: true,
     wakeOnDetachedRequest: true,
     replyEndsWithUsageUpdate: true,
@@ -483,6 +489,11 @@ export function makeAntigravityAcpAdapterFlavor(
             }),
           hasPendingReply: (sessionId: string) =>
             readAntigravityPendingReply({
+              profileDirectory,
+              sessionId,
+            }),
+          hasActiveReply: (sessionId: string) =>
+            readAntigravityActiveReply({
               profileDirectory,
               sessionId,
             }),

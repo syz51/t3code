@@ -17,10 +17,20 @@ import {
 } from "./AntigravityChildWork.ts";
 import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
 
+// CORTEX_STEP_TYPE_TOOL (classic tool step) in the native trajectory.
+const TOOL_STEP_TYPE = 8;
+// CORTEX_STEP_TYPE_USER_INPUT in the native trajectory.
+const USER_INPUT_STEP_TYPE = 14;
 // CORTEX_STEP_TYPE_ERROR_MESSAGE in the native trajectory.
 const ERROR_STEP_TYPE = 17;
 // CORTEX_STEP_TYPE_PLANNER_RESPONSE: the model answered within this turn.
 const PLANNER_RESPONSE_STEP_TYPE = 15;
+// CORTEX_STEP_TYPE_GENERIC: tool execution step.
+const GENERIC_STEP_TYPE = 132;
+// CORTEX_STEP_STATUS_PENDING / RUNNING / WAITING (explicitly excludes 0 = UNSPECIFIED).
+const PENDING_STEP_STATUS = 1;
+const RUNNING_STEP_STATUS = 2;
+const WAITING_STEP_STATUS = 4;
 // CORTEX_STEP_STATUS_DONE.
 const DONE_STEP_STATUS = 3;
 // CORTEX_STEP_STATUS_ERROR.
@@ -398,6 +408,81 @@ interface PromptBaseline {
 
 // Where each check's prompt started, so a prompt-steer can read the whole turn.
 const promptBaselines = new WeakMap<PromptOutcomeCheck, PromptBaseline>();
+
+const latestStepIsActive = (database: NodeSqlite.DatabaseSync): boolean => {
+  const columns = new Set(
+    database
+      .prepare("SELECT name FROM pragma_table_info('steps')")
+      .all()
+      .flatMap((column) => (typeof column.name === "string" ? [column.name] : [])),
+  );
+  const hasStatus = columns.has("status");
+  const hasFormat = columns.has("step_format");
+  const row = database
+    .prepare(
+      `SELECT idx, step_type AS type, ${hasStatus ? "status" : "NULL"} AS status,
+         ${hasFormat ? "step_format" : "NULL"} AS format
+       FROM steps ORDER BY idx DESC LIMIT 1`,
+    )
+    .get();
+  if (typeof row?.type !== "number") return false;
+  const status = typeof row.status === "number" ? row.status : null;
+  if (
+    status === PENDING_STEP_STATUS ||
+    status === RUNNING_STEP_STATUS ||
+    status === WAITING_STEP_STATUS
+  ) {
+    return true;
+  }
+  if (
+    row.type === USER_INPUT_STEP_TYPE ||
+    row.type === TOOL_STEP_TYPE ||
+    row.type === GENERIC_STEP_TYPE
+  ) {
+    return status === DONE_STEP_STATUS || status === ERROR_STEP_STATUS;
+  }
+  if (row.type === PLANNER_RESPONSE_STEP_TYPE && status === DONE_STEP_STATUS && hasFormat) {
+    if (row.format !== 0 || typeof row.idx !== "number") return false;
+    const full = database
+      .prepare(
+        "SELECT step_payload AS payload FROM steps WHERE idx = ? AND length(step_payload) <= ?",
+      )
+      .get(row.idx, MAX_PLANNER_PAYLOAD_BYTES);
+    return (
+      full?.payload instanceof Uint8Array &&
+      antigravityPlannerStepHasToolCalls(full.payload) === true
+    );
+  }
+  return false;
+};
+
+/**
+ * True while the session's native SQLite trajectory still ends in an in-progress step,
+ * an unexecuted planner tool call, or a completed tool/user step awaiting the next planner reply.
+ * Fails closed to `false` when the database is missing, linked, or unreadable.
+ */
+export const readAntigravityActiveReply = Effect.fn("AntigravityTurnOutcome.readActiveReply")(
+  function* (input: { readonly profileDirectory: string; readonly sessionId: string }) {
+    if (!NATIVE_SESSION_ID.test(input.sessionId)) return false;
+    const segments = [...conversationSegments, `${input.sessionId}.db`];
+    const database = yield* Effect.tryPromise({
+      try: async () => {
+        const root = await antigravityProfileRoot(input.profileDirectory);
+        if (root === undefined) return undefined;
+        if ((await antigravityManagedPath(root, conversationSegments, "directory")) === undefined) {
+          return undefined;
+        }
+        return await antigravityManagedPath(root, segments, "file");
+      },
+      catch: sessionLogError,
+    }).pipe(Effect.orElseSucceed(() => undefined));
+    if (database === undefined) return false;
+    return yield* readSteps(database.path, latestStepIsActive).pipe(
+      Effect.map((active) => active === true),
+      Effect.orElseSucceed(() => false),
+    );
+  },
+);
 
 /**
  * Antigravity reports an upstream API failure as a chat message and `end_turn`. Its

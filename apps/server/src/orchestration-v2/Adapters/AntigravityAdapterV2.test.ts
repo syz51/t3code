@@ -3417,4 +3417,113 @@ describe("AntigravityAdapterV2 fork behavior", () => {
         assert.equal(resumeFailure._tag, "ProviderAdapterResumeThreadError");
       }).pipe(Effect.provide(layerSession)),
   );
+
+  it.effect(
+    "configures a 30m idle timeout and keeps sessions pinned while a high-priority wake is queued",
+    () =>
+      Effect.gen(function* () {
+        const profile = yield* makeAgyProfile("t3-agy-idle-pin-");
+        const agy = yield* openAgyHarness({
+          profileDirectory: profile.dir,
+          enableContinuation: true,
+        });
+        assert.equal(agy.harness.session.idleTimeoutMs, 30 * 60 * 1000);
+        assert.isFalse(yield* agy.harness.session.hasPendingBackgroundWork!);
+
+        yield* profile.writeJson(SESSION_ID, "messages", "wake-1.json", {
+          id: "wake-1",
+          priority: "MESSAGE_PRIORITY_HIGH",
+          sender: `${SESSION_ID}/task-1`,
+        });
+        assert.isTrue(yield* agy.harness.session.hasPendingBackgroundWork!);
+
+        yield* profile.writeJson(SESSION_ID, "messages", "read.json", { "wake-1": true });
+        assert.isFalse(yield* agy.harness.session.hasPendingBackgroundWork!);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "holds an open continuation reply past 2m while native steps stay active and fails instead of falsely completing at the 15m ceiling",
+    () =>
+      Effect.gen(function* () {
+        const profile = yield* makeAgyProfile("t3-agy-open-reply-active-");
+        const agy = yield* openRunningCommand(
+          { WaitMsBeforeAsync: 10000 },
+          {
+            profileDirectory: profile.dir,
+            agentVersion: "1.5.29",
+            holdsFirstPrompt: true,
+            skipInitialUsage: true,
+          },
+        );
+        const turn1 = yield* agy.thread.startTurn("turn 1");
+        yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) => e.turnItem.type === "assistant_message",
+        );
+        yield* profile.writePlannerStep(0, { status: 3 });
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("10 seconds");
+        assert.equal((yield* turn1.awaitTerminal()).status, "completed");
+
+        // Detached command completes and wakes a continuation turn.
+        yield* agy.send(u.cmdDone(agy.command));
+        assert.lengthOf(agy.offers, 1);
+        yield* agy.offers[0]!.dispatchIfCurrent!(Effect.void);
+        const turn2 = yield* agy.thread.startTurn("wake", agy.continuation);
+
+        // Model starts streaming a long tool-generating step (>2m quiet after thought chunk).
+        yield* profile.writePlannerStep(1, { status: 3, withToolCall: true });
+        yield* Queue.clear(agy.scheduledFinalizes);
+        yield* agy.send(u.thought("Drafting large multi-file output."));
+        assert.equal(yield* Queue.take(agy.scheduledFinalizes), "2 minutes");
+        yield* TestClock.adjust("2 minutes");
+        assert.equal(yield* Queue.take(agy.scheduledFinalizes), "2 minutes");
+        assert.lengthOf(agy.harness.terminals(), 1);
+        yield* TestClock.adjust("2 minutes");
+        assert.equal(yield* Queue.take(agy.scheduledFinalizes), "2 minutes");
+        assert.lengthOf(agy.harness.terminals(), 1);
+
+        // Progress arrives after 4m; turn continues and finishes normally on usage_update.
+        yield* agy.send(u.msg("All three files written."));
+        yield* profile.writePlannerStep(2, { status: 3 });
+        yield* Queue.clear(agy.scheduledFinalizes);
+        yield* agy.send(AGY_USAGE);
+        assert.equal(yield* Queue.take(agy.scheduledFinalizes), "3000 millis");
+        yield* TestClock.adjust("3 seconds");
+        assert.equal((yield* turn2.awaitTerminal()).status, "completed");
+        assert.include(agy.harness.assistantText(turn2), "All three files written.");
+
+        // If a continuation stays active in the DB with zero ACP updates past 15m, fail and restart instead of emitting completed.
+        yield* Queue.clear(agy.scheduledFinalizes);
+        yield* agy.send(u.msg("Stalled continuation."));
+        assert.lengthOf(agy.offers, 2);
+        yield* agy.offers[1]!.dispatchIfCurrent!(Effect.void);
+        const turn3 = yield* agy.thread.startTurn("wake-stalled", agy.continuation);
+        assert.equal(yield* Queue.take(agy.scheduledFinalizes), "2 minutes");
+        yield* profile.writePlannerStep(3, { status: 2 });
+        for (let step = 0; step < 7; step += 1) {
+          yield* TestClock.adjust("2 minutes");
+          assert.equal(yield* Queue.take(agy.scheduledFinalizes), "2 minutes");
+        }
+        yield* TestClock.adjust("2 minutes");
+        const stalledTerminal = yield* turn3.awaitTerminal();
+        assert.equal(stalledTerminal.status, "failed");
+        assert.isNotNull(stalledTerminal.failure);
+
+        // Once the runtime is retired for restart, stale wakes on disk must not pin the dead session.
+        yield* profile.writeJson(SESSION_ID, "messages", "stale-wake.json", {
+          id: "stale-wake",
+          priority: "MESSAGE_PRIORITY_HIGH",
+          sender: `${SESSION_ID}/task-1`,
+        });
+        assert.isFalse(yield* agy.harness.session.hasPendingBackgroundWork!);
+        yield* profile.writeJson(SESSION_ID, "messages", "read.json", { "stale-wake": true });
+
+        yield* agy.releaseSteer;
+        const turn4 = yield* agy.thread.turn("recover");
+        assert.equal(turn4.terminal.status, "completed");
+        assert.equal(agy.spawnCount(), 2);
+      }).pipe(Effect.provide(layerSession)),
+  );
 });
