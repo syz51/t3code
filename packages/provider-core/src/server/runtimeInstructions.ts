@@ -1,6 +1,6 @@
 import type { AgentFeedbackMode } from "@t3tools/contracts";
 
-import type { ProviderAdapterV2RuntimePolicy } from "./ProviderAdapter.ts";
+import type { ProviderAdapterRuntimePolicy } from "./ProviderAdapter.ts";
 
 const LINK_PULL_REQUESTS =
   "Link each PR you create, take over, or push to: link_pull_request, or link_pull_requests for several, full URL, every stack layer, as your next call. Host tools don't link for you. If linking fails, say so. Skip PRs you only read or review and PRs named only as background.";
@@ -11,8 +11,8 @@ const PULL_REQUEST_TOOLS =
 const LINK_ISSUES =
   "If available, call link_issue for each issue you take on or file, even via CLI; skip issues you only read.";
 
-/** None while agent feedback is off, so users who never opt in pay no context for it. */
-const AGENT_FEEDBACK_INSTRUCTIONS = {
+/** Omit feedback instructions when the tool is disabled. */
+export const AGENT_FEEDBACK_INSTRUCTIONS = {
   off: "",
   "on-request": "Use `t3_feedback` only when the user asks you to send T3 feedback.",
   auto: "`t3_feedback` reports are wanted and cheap. Send one, then continue, when a T3 tool or `t3` command fails or gives a wrong result, the user corrects how you use T3 Code, or a T3 capability you looked for is missing. Once per problem; also when the user asks. Only about T3 Code, never the user's code or other tools.",
@@ -32,7 +32,7 @@ ${replacesSessionBlock ? "This block replaces the pull_request_linking block in 
 ${LINK_ISSUES}
 </pull_request_linking>`;
 
-/** Omit model and effort when the harness manages them dynamically. */
+/** Omit model and effort when the harness can change them without resending this text. */
 export function buildRuntimeInstructions(runtime: {
   readonly harness: string;
   readonly agentFeedback?: AgentFeedbackMode;
@@ -44,7 +44,7 @@ export function buildRuntimeInstructions(runtime: {
   /** A delegate_task child. It always gets its own block, which overrides a session-carried top-level one. */
   readonly delegatedChild?: boolean;
   /** Adds the folder list of a multi-folder thread. */
-  readonly runtimePolicy?: Pick<ProviderAdapterV2RuntimePolicy, "cwd" | "workspace"> | undefined;
+  readonly runtimePolicy?: Pick<ProviderAdapterRuntimePolicy, "cwd" | "workspace"> | undefined;
 }): string {
   const harness = toSingleLine(runtime.harness);
   const model = toSingleLine(runtime.model ?? "");
@@ -52,8 +52,8 @@ export function buildRuntimeInstructions(runtime: {
   const effort = toSingleLine(runtime.reasoningEffort ?? "");
   const modelLabel =
     modelName && modelName !== model ? `${modelName} (model slug: ${model})` : model;
-  const modelInfo = model && model !== "auto" && model !== "default" ? `, as ${modelLabel}` : "";
-  const effortInfo = effort ? ` with ${effort} reasoning effort` : "";
+  const modelInfo = model && !isUnnamedSetting(model) ? `, as ${modelLabel}` : "";
+  const effortInfo = effort && !isUnnamedSetting(effort) ? ` with ${effort} reasoning effort` : "";
   const runtimeInfo = `<runtime_info>In case you're asked: you are running in T3 Code through the ${harness} harness${modelInfo}${effortInfo}. No need to mention this otherwise. You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>`;
   const feedbackLine = AGENT_FEEDBACK_INSTRUCTIONS[runtime.agentFeedback ?? "off"];
   const feedback = feedbackLine ? `\n${feedbackLine}` : "";
@@ -68,6 +68,8 @@ export function buildRuntimeInstructions(runtime: {
   const linked = [runtimeInfo, ...pullRequests].join("\n\n");
   return [linked + feedback, ...(workspace === "" ? [] : [workspace])].join("\n\n");
 }
+
+const isUnnamedSetting = (value: string) => /^(auto|default)$/i.test(value);
 
 function toSingleLine(value: string): string {
   return value.replaceAll(/\s+/g, " ").trim();
@@ -98,7 +100,7 @@ const folderPath = (value: string) =>
 
 /** Lists a multi-folder thread's folders. Empty for single-folder threads, so their text is unchanged. */
 export function buildWorkspaceInstructions(
-  runtimePolicy: Pick<ProviderAdapterV2RuntimePolicy, "cwd" | "workspace">,
+  runtimePolicy: Pick<ProviderAdapterRuntimePolicy, "cwd" | "workspace">,
 ): string {
   const workspace = runtimePolicy.workspace;
   if (workspace === undefined || workspace.folders.length === 0) return "";

@@ -4,11 +4,10 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { AuthSessionId, MessageId, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
+import { MessageId, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import * as ConfigProvider from "effect/ConfigProvider";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -22,7 +21,7 @@ import * as TestConsole from "effect/testing/TestConsole";
 import { CliError, Command } from "effect/cli";
 import { vi } from "vite-plus/test";
 
-import * as McpBridge from "../mcp/AcpMcpStdioBridge.ts";
+import { AcpMcpBridgeError, type McpToolSession } from "../mcp/AcpMcpStdioBridge.ts";
 import {
   makePersistedServerRuntimeState,
   persistServerRuntimeState,
@@ -32,37 +31,13 @@ import {
   readLatestMessages,
   resolveProject,
   threadCommand,
+  ThreadToolSessionConnector,
   type ThreadTools,
   waitForRun,
 } from "./thread.ts";
 
-const deletedSessionIds: Array<string> = [];
-const revokedSessionIds: Array<string> = [];
-
-vi.mock("../auth/EnvironmentAuth.ts", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../auth/EnvironmentAuth.ts")>();
-  return {
-    ...actual,
-    layerRuntime: Layer.mock(actual.EnvironmentAuth)({
-      issueMcpClientSession: () =>
-        Effect.map(DateTime.now, (expiresAt) => ({
-          sessionId: AuthSessionId.make("test-session"),
-          token: "synthetic-token",
-          expiresAt,
-        })),
-      revokeSession: (sessionId) =>
-        Effect.sync(() => {
-          revokedSessionIds.push(sessionId);
-          return true;
-        }),
-      deleteSession: (sessionId) =>
-        Effect.sync(() => {
-          deletedSessionIds.push(sessionId);
-          return true;
-        }),
-    }),
-  };
-});
+const provideToolSession = (call: McpToolSession["call"]) =>
+  Effect.provideService(ThreadToolSessionConnector, () => Effect.succeed({ call }));
 
 const threadId = ThreadId.make("thread-1");
 const runId = RunId.make("run-1");
@@ -109,35 +84,6 @@ it.effect("list includes delegated threads across pages and still leaves out sub
       delegatedFrom: { environmentId: "env-1", threadId: "remote", title: "Remote" },
     };
     const subagent = { ...item("child"), parentThreadId: "root", relationshipToParent: "subagent" };
-    using _session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
-      Effect.succeed({
-        call: (tool, args) => {
-          if (tool === "t3_project_list")
-            return Effect.succeed({
-              structuredContent: {
-                projects: [{ id: projectId, title: "Project", workspaceRoot: baseDir }],
-                nextCursor: null,
-              },
-            });
-          if (tool === "t3_thread_list") {
-            const all = args.includeSubagents ? [root, subagent, delegated] : [root];
-            const cursor = Number(args.cursor);
-            return Effect.succeed({
-              structuredContent: {
-                projectId,
-                currentThreadId: null,
-                threads: all.slice(cursor, cursor + 2),
-                nextCursor: cursor + 2 < all.length ? cursor + 2 : null,
-                total: all.length,
-              },
-            });
-          }
-          return Effect.die(`unexpected ${tool} call`);
-        },
-      }),
-    );
-    deletedSessionIds.length = 0;
-    revokedSessionIds.length = 0;
     yield* Command.runWith(threadCommand, { version: "0.0.0" })([
       "list",
       "--project",
@@ -145,15 +91,146 @@ it.effect("list includes delegated threads across pages and still leaves out sub
       "--json",
       "--base-dir",
       baseDir,
-    ]);
-    assert.deepStrictEqual(deletedSessionIds, ["test-session"]);
-    assert.deepStrictEqual(revokedSessionIds, []);
+    ]).pipe(
+      provideToolSession((tool, args) => {
+        if (tool === "t3_project_list")
+          return Effect.succeed({
+            structuredContent: {
+              projects: [{ id: projectId, title: "Project", workspaceRoot: baseDir }],
+              nextCursor: null,
+            },
+          });
+        if (tool === "t3_thread_list") {
+          const all = args.includeSubagents ? [root, subagent, delegated] : [root];
+          const cursor = Number(args.cursor);
+          return Effect.succeed({
+            structuredContent: {
+              projectId,
+              currentThreadId: null,
+              threads: all.slice(cursor, cursor + 2),
+              nextCursor: cursor + 2 < all.length ? cursor + 2 : null,
+              total: all.length,
+            },
+          });
+        }
+        return Effect.die(`unexpected ${tool} call`);
+      }),
+    );
     const listed = JSON.parse(String((yield* TestConsole.logLines).at(-1))) as Array<{
       threadId: string;
     }>;
     assert.deepStrictEqual(
       listed.map((entry) => entry.threadId),
       ["root", "delegated"],
+    );
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        NetService.layer,
+        ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_PORT: "3773" } })),
+      ),
+    ),
+  ),
+);
+
+it.effect("list --json lists every pull request linked to a thread, not the 5-entry preview", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-list-prs-" });
+    yield* persistServerRuntimeState({
+      path: path.join(baseDir, "userdata", "server-runtime.json"),
+      state: yield* makePersistedServerRuntimeState({
+        config: { host: "127.0.0.1", devUrl: undefined },
+        port: 3_773,
+      }),
+    });
+    const projectId = ProjectId.make("project-1");
+    const numbers = [1, 2, 3, 4, 5, 6, 7, 8];
+    const entry = (number: number) => ({
+      host: "github.com",
+      repository: "acme/app",
+      number,
+      url: `https://github.com/acme/app/pull/${number}`,
+      source: "agent",
+      state: "open",
+      watching: false,
+      watchStartedAt: null,
+    });
+    // The server previews at most 5 open pull requests in thread results.
+    const thread = {
+      threadId: "thread-1",
+      projectId,
+      title: "Stack",
+      createdBy: "user",
+      creationSource: "web",
+      status: "idle",
+      latestRunId: null,
+      providerInstanceId: "codex",
+      model: "test",
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      linkedPullRequest: null,
+      pullRequests: numbers.slice(0, 5).map(entry),
+      pullRequestCount: numbers.length,
+      openPullRequestCount: numbers.length,
+      settled: false,
+      settledAt: null,
+      snoozed: false,
+      snoozedUntil: null,
+      parentThreadId: null,
+      relationshipToParent: null,
+      itemCount: 0,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    yield* Command.runWith(threadCommand, { version: "0.0.0" })([
+      "list",
+      "--project",
+      projectId,
+      "--json",
+      "--base-dir",
+      baseDir,
+    ]).pipe(
+      provideToolSession((tool) => {
+        if (tool === "t3_project_list")
+          return Effect.succeed({
+            structuredContent: {
+              projects: [{ id: projectId, title: "Project", workspaceRoot: baseDir }],
+              nextCursor: null,
+            },
+          });
+        if (tool === "t3_thread_list")
+          return Effect.succeed({
+            structuredContent: {
+              projectId,
+              currentThreadId: null,
+              threads: [thread],
+              nextCursor: null,
+              total: 1,
+            },
+          });
+        if (tool === "list_thread_pull_requests")
+          return Effect.succeed({
+            structuredContent: {
+              pullRequests: numbers.map(entry),
+              chains: [],
+              nextCursor: null,
+              total: numbers.length,
+            },
+          });
+        return Effect.die(`unexpected ${tool} call`);
+      }),
+    );
+    const listed = JSON.parse(String((yield* TestConsole.logLines).at(-1))) as Array<{
+      pullRequests?: Array<{ number: number }>;
+    }>;
+    assert.deepStrictEqual(
+      (listed[0]?.pullRequests ?? []).map((pr) => pr.number).toSorted((a, b) => a - b),
+      numbers,
     );
   }).pipe(
     Effect.scoped,
@@ -205,41 +282,34 @@ it.effect("list shows that a thread is waiting for an answer, not only that it i
       createdAt: "2026-01-01T00:00:00.000Z",
       updatedAt: "2026-01-01T00:00:00.000Z",
     };
-    using _session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
-      Effect.succeed({
-        call: (tool) => {
-          if (tool === "t3_project_list")
-            return Effect.succeed({
-              structuredContent: {
-                projects: [{ id: projectId, title: "Project", workspaceRoot: baseDir }],
-                nextCursor: null,
-              },
-            });
-          if (tool === "t3_thread_list")
-            return Effect.succeed({
-              structuredContent: {
-                projectId,
-                currentThreadId: null,
-                threads: [asking],
-                nextCursor: null,
-                total: 1,
-              },
-            });
-          if (tool === "t3_thread_read")
-            return Effect.succeed({
-              structuredContent: { thread: { ...asking, pendingRequestCount: 1 } },
-            });
-          return Effect.die(`unexpected ${tool} call`);
-        },
-      }),
-    );
     yield* Command.runWith(threadCommand, { version: "0.0.0" })([
       "list",
       "--project",
       projectId,
       "--base-dir",
       baseDir,
-    ]);
+    ]).pipe(
+      provideToolSession((tool) => {
+        if (tool === "t3_project_list")
+          return Effect.succeed({
+            structuredContent: {
+              projects: [{ id: projectId, title: "Project", workspaceRoot: baseDir }],
+              nextCursor: null,
+            },
+          });
+        if (tool === "t3_thread_list")
+          return Effect.succeed({
+            structuredContent: {
+              projectId,
+              currentThreadId: null,
+              threads: [asking],
+              nextCursor: null,
+              total: 1,
+            },
+          });
+        return Effect.die(`unexpected ${tool} call`);
+      }),
+    );
     const line = String(
       (yield* TestConsole.logLines).find((entry) => String(entry).startsWith("asking")),
     );
@@ -270,56 +340,91 @@ it.effect("send answers the question a thread waits on instead of queuing behind
       }),
     });
     const calls: Array<{ readonly tool: string; readonly args: unknown }> = [];
-    let questions = [{ id: "color" }];
-    using _session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
-      Effect.succeed({
-        call: (tool, args) => {
-          calls.push({ tool, args });
-          if (tool !== "t3_pending_request") return Effect.die(`unexpected ${tool} call`);
-          const action = (args as { readonly action: string }).action;
-          return Effect.succeed({
-            structuredContent:
-              action === "list"
-                ? { requestIds: ["request-1"] }
-                : action === "read"
-                  ? { requestId: "request-1", questions }
-                  : { sequence: 7 },
-          });
-        },
-      }),
-    );
-    yield* Command.runWith(threadCommand, { version: "0.0.0" })([
-      "send",
-      threadId,
-      "blue",
-      "--base-dir",
-      baseDir,
-    ]);
-    assert.deepStrictEqual(calls.at(-1), {
-      tool: "t3_pending_request",
-      args: { action: "respond", threadId, requestId: "request-1", answers: { color: "blue" } },
+    let questions: ReadonlyArray<Record<string, unknown>> = [];
+    const withSession = provideToolSession((tool, args) => {
+      calls.push({ tool, args });
+      if (tool !== "t3_pending_request") return Effect.die(`unexpected ${tool} call`);
+      const action = (args as { readonly action: string }).action;
+      return Effect.succeed({
+        structuredContent:
+          action === "list"
+            ? { requestIds: ["request-1"] }
+            : action === "read"
+              ? { requestId: "request-1", questions }
+              : { sequence: 7 },
+      });
     });
-    assert.strictEqual((yield* TestConsole.logLines).at(-1), "Answered.");
-
-    questions = [{ id: "color" }, { id: "size" }];
-    const error = yield* Effect.flip(
+    const send = (message: string) =>
       Command.runWith(threadCommand, { version: "0.0.0" })([
         "send",
         threadId,
-        "blue",
+        message,
         "--base-dir",
         baseDir,
-      ]),
-    );
-    assert.strictEqual(
-      error.message,
-      `Thread ${threadId} is waiting on 2 questions. Answer them in T3 Code.`,
-    );
-    assert.deepStrictEqual(calls.at(-1)?.args, {
-      action: "read",
-      threadId,
-      requestId: "request-1",
-    });
+      ]).pipe(withSession);
+    const fixed = {
+      id: "color",
+      allowCustomAnswer: false,
+      options: [
+        { label: "Blue", value: "blue" },
+        { label: '" blue "', value: " blue " },
+      ],
+    };
+    for (const { question, message, answer } of [
+      { question: { id: "color", options: [] }, message: " blue ", answer: " blue " },
+      { question: fixed, message: "Blue", answer: "blue" },
+      // Provider values that differ only in whitespace stay distinct.
+      { question: fixed, message: " blue ", answer: " blue " },
+      { question: { ...fixed, multiSelect: true }, message: "blue", answer: ["blue"] },
+      {
+        question: { ...fixed, multiSelect: true, allowCustomAnswer: true },
+        message: "Blue",
+        answer: ["blue"],
+      },
+    ]) {
+      questions = [question];
+      yield* send(message);
+      assert.deepStrictEqual(calls.at(-1)?.args, {
+        action: "respond",
+        threadId,
+        requestId: "request-1",
+        answers: { color: answer },
+      });
+    }
+    assert.strictEqual((yield* TestConsole.logLines).at(-1), "Answered.");
+
+    const unanswered = `Thread ${threadId} is waiting on a question this message does not answer. Answer it in T3 Code.`;
+    for (const { pending, message, detail } of [
+      {
+        pending: [
+          { id: "color", options: [] },
+          { id: "size", options: [] },
+        ],
+        message: "blue",
+        detail: `Thread ${threadId} is waiting on 2 questions. Answer them in T3 Code.`,
+      },
+      { pending: [fixed], message: "red", detail: unanswered },
+      { pending: [fixed], message: "blue ", detail: unanswered },
+      {
+        pending: [{ ...fixed, multiSelect: true, minSelections: 2 }],
+        message: "blue",
+        detail: unanswered,
+      },
+      {
+        pending: [{ ...fixed, multiSelect: true, minSelections: 2, allowCustomAnswer: true }],
+        message: "blue",
+        detail: unanswered,
+      },
+    ]) {
+      questions = pending;
+      const error = yield* Effect.flip(send(message));
+      assert.strictEqual(error.message, detail);
+      assert.deepStrictEqual(calls.at(-1)?.args, {
+        action: "read",
+        threadId,
+        requestId: "request-1",
+      });
+    }
   }).pipe(
     Effect.scoped,
     Effect.provide(
@@ -330,6 +435,97 @@ it.effect("send answers the question a thread waits on instead of queuing behind
         ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_PORT: "3773" } })),
       ),
     ),
+  ),
+);
+
+it.effect("list resolves external tracked folders without overriding registered projects", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-tracked-path-" });
+    const baseDir = path.join(root, "state");
+    const primary = path.join(root, "primary");
+    const external = path.join(root, "shared");
+    const cwd = path.join(external, "src");
+    const unrelated = path.join(root, "shared-copy");
+    yield* fs.makeDirectory(primary);
+    yield* fs.makeDirectory(cwd, { recursive: true });
+    yield* fs.makeDirectory(unrelated);
+    yield* persistServerRuntimeState({
+      path: path.join(baseDir, "userdata", "server-runtime.json"),
+      state: yield* makePersistedServerRuntimeState({
+        config: { host: "127.0.0.1", devUrl: undefined },
+        port: 3_773,
+      }),
+    });
+
+    const first = {
+      id: ProjectId.make("primary-project"),
+      title: "Primary project",
+      workspaceRoot: primary,
+      trackedFolders: [{ path: external, name: "Shared" }],
+    };
+    const other = {
+      ...first,
+      id: ProjectId.make("other-project"),
+      title: "Other project",
+      workspaceRoot: unrelated,
+    };
+    const registered = {
+      id: ProjectId.make("shared-project"),
+      title: "Shared project",
+      workspaceRoot: external,
+    };
+    let projects: ReadonlyArray<typeof first | typeof registered> = [first];
+    const calls: unknown[] = [];
+    const list = (project?: string) =>
+      Command.runWith(threadCommand, { version: "0.0.0" })([
+        "list",
+        "--json",
+        "--base-dir",
+        baseDir,
+        ...(project === undefined ? [] : ["--project", project]),
+      ]).pipe(
+        provideToolSession((tool, args) => {
+          if (tool === "t3_project_list")
+            return Effect.succeed({ structuredContent: { projects, nextCursor: null } });
+          if (tool === "t3_thread_list") {
+            calls.push(args.projectId);
+            return Effect.succeed({
+              structuredContent: {
+                projectId: args.projectId,
+                currentThreadId: null,
+                threads: [],
+                nextCursor: null,
+                total: 0,
+              },
+            });
+          }
+          return Effect.die(`unexpected ${tool} call`);
+        }),
+        Effect.provideService(HostProcess.WorkingDirectory, cwd),
+      );
+
+    yield* list();
+    yield* list(path.join(external, "src", "not-created.ts"));
+    assert.deepStrictEqual(calls, [first.id, first.id]);
+    const notFound = yield* Effect.flip(list(unrelated));
+    assert.include(notFound.message, "No T3 Code project matches");
+
+    projects = [first, other];
+    const ambiguous = yield* Effect.flip(list());
+    assert.include(ambiguous.message, "Primary project (primary-project)");
+    assert.include(ambiguous.message, "Other project (other-project)");
+    assert.include(ambiguous.message, "Pass a project id instead.");
+
+    projects = [first, { ...other, trackedFolders: [{ path: cwd, name: "Nested" }] }];
+    yield* list();
+    projects = [first, other, registered];
+    yield* list();
+    assert.deepStrictEqual(calls, [first.id, first.id, other.id, registered.id]);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer)),
   ),
 );
 
@@ -391,22 +587,18 @@ it.effect(
           port: 3_773,
         }),
       });
-      using _session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
-        Effect.succeed({
-          call: (tool, args) => {
-            switch (tool) {
-              case "t3_project_list":
-                return Effect.succeed({ structuredContent: { projects, nextCursor: null } });
-              case "t3_thread_launch":
-                return Effect.succeed({
-                  structuredContent: { threadId, projectId: args.projectId, runId: null },
-                });
-              default:
-                return Effect.die(`unexpected ${tool} call`);
-            }
-          },
-        }),
-      );
+      const withSession = provideToolSession((tool, args) => {
+        switch (tool) {
+          case "t3_project_list":
+            return Effect.succeed({ structuredContent: { projects, nextCursor: null } });
+          case "t3_thread_launch":
+            return Effect.succeed({
+              structuredContent: { threadId, projectId: args.projectId, runId: null },
+            });
+          default:
+            return Effect.die(`unexpected ${tool} call`);
+        }
+      });
 
       for (const [identifier, expectedProjectId] of [
         ["intended-project", "intended-project"],
@@ -436,6 +628,7 @@ it.effect(
           "--base-dir",
           baseDir,
         ]).pipe(
+          withSession,
           Effect.provideService(HostProcess.HomeDirectory, home),
           Effect.provideService(HostProcess.WorkingDirectory, cwd),
         );
@@ -454,11 +647,27 @@ it.effect(
         "--base-dir",
         baseDir,
       ]).pipe(
+        withSession,
         Effect.provideService(HostProcess.HomeDirectory, home),
         Effect.provideService(HostProcess.WorkingDirectory, cwd),
         Effect.flip,
       );
       assert.strictEqual(outsideError._tag, "ThreadProjectNotFoundError");
+
+      const unknownIdError = yield* Command.runWith(threadCommand, { version: "0.0.0" })([
+        "start",
+        "00000000-0000-4000-8000-000000000000",
+        "Inspect this project",
+        "--json",
+        "--base-dir",
+        baseDir,
+      ]).pipe(
+        withSession,
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provideService(HostProcess.WorkingDirectory, cwd),
+        Effect.flip,
+      );
+      assert.strictEqual(unknownIdError._tag, "ThreadProjectNotFoundError");
     }).pipe(
       Effect.scoped,
       Effect.provide(
@@ -488,27 +697,21 @@ it.effect("start leaves the workspace to the project's default unless a flag cho
       }),
     });
     const launches: Array<Record<string, unknown>> = [];
-    using _session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
-      Effect.succeed({
-        call: (tool, args) => {
-          if (tool === "t3_project_list") {
-            return Effect.succeed({
-              structuredContent: {
-                projects: [
-                  { id: ProjectId.make("project-1"), title: "Project", workspaceRoot: root },
-                ],
-                nextCursor: null,
-              },
-            });
-          }
-          if (tool !== "t3_thread_launch") return Effect.die(`unexpected ${tool} call`);
-          launches.push(args);
-          return Effect.succeed({
-            structuredContent: { threadId, projectId: args.projectId, runId: null },
-          });
-        },
-      }),
-    );
+    const withSession = provideToolSession((tool, args) => {
+      if (tool === "t3_project_list") {
+        return Effect.succeed({
+          structuredContent: {
+            projects: [{ id: ProjectId.make("project-1"), title: "Project", workspaceRoot: root }],
+            nextCursor: null,
+          },
+        });
+      }
+      if (tool !== "t3_thread_launch") return Effect.die(`unexpected ${tool} call`);
+      launches.push(args);
+      return Effect.succeed({
+        structuredContent: { threadId, projectId: args.projectId, runId: null },
+      });
+    });
     const start = (...flags: ReadonlyArray<string>) =>
       Command.runWith(threadCommand, { version: "0.0.0" })([
         "start",
@@ -517,7 +720,7 @@ it.effect("start leaves the workspace to the project's default unless a flag cho
         "--base-dir",
         baseDir,
         ...flags,
-      ]);
+      ]).pipe(withSession);
 
     yield* start();
     yield* start("--local");
@@ -735,27 +938,6 @@ it.effect("configure sets the model, then prints what the thread now uses", () =
     });
     const calls: Array<unknown> = [];
     let modelSelection: unknown = { instanceId: "codex", model: "gpt-5.4" };
-    using _session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
-      Effect.succeed({
-        call: (tool, args) => {
-          if (tool !== "t3_thread_configure") return Effect.die(`unexpected ${tool} call`);
-          calls.push(args);
-          const input = args as { readonly modelSelection?: unknown };
-          if (input.modelSelection !== undefined) {
-            modelSelection = input.modelSelection;
-            return Effect.succeed({ structuredContent: { sequence: 3 } });
-          }
-          return Effect.succeed({
-            structuredContent: {
-              threadId,
-              modelSelection,
-              runtimeMode: "full-access",
-              interactionMode: "default",
-            },
-          });
-        },
-      }),
-    );
     yield* Command.runWith(threadCommand, { version: "0.0.0" })([
       "configure",
       threadId,
@@ -767,7 +949,25 @@ it.effect("configure sets the model, then prints what the thread now uses", () =
       "reasoningEffort=high",
       "--base-dir",
       baseDir,
-    ]);
+    ]).pipe(
+      provideToolSession((tool, args) => {
+        if (tool !== "t3_thread_configure") return Effect.die(`unexpected ${tool} call`);
+        calls.push(args);
+        const input = args as { readonly modelSelection?: unknown };
+        if (input.modelSelection !== undefined) {
+          modelSelection = input.modelSelection;
+          return Effect.succeed({ structuredContent: { sequence: 3 } });
+        }
+        return Effect.succeed({
+          structuredContent: {
+            threadId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+          },
+        });
+      }),
+    );
     assert.deepStrictEqual(calls, [
       {
         threadId,
@@ -1051,20 +1251,16 @@ it.effect("interrupt prints a concise status line for each interrupt result stat
     ] as const;
 
     let index = 0;
-    using _session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
-      Effect.succeed({
-        call: (tool, args) => {
-          if (tool === "t3_pending_request") {
-            return Effect.succeed({ structuredContent: { requestIds: [] } });
-          }
-          calls.push({ tool, args });
-          const next = cases[index++];
-          return next === undefined
-            ? Effect.die(`unexpected ${tool} call`)
-            : Effect.succeed({ structuredContent: next.result });
-        },
-      }),
-    );
+    const withSession = provideToolSession((tool, args) => {
+      if (tool === "t3_pending_request") {
+        return Effect.succeed({ structuredContent: { requestIds: [] } });
+      }
+      calls.push({ tool, args });
+      const next = cases[index++];
+      return next === undefined
+        ? Effect.die(`unexpected ${tool} call`)
+        : Effect.succeed({ structuredContent: next.result });
+    });
 
     for (const testCase of cases) {
       yield* Command.runWith(threadCommand, { version: "0.0.0" })([
@@ -1072,7 +1268,7 @@ it.effect("interrupt prints a concise status line for each interrupt result stat
         threadId,
         "--base-dir",
         baseDir,
-      ]);
+      ]).pipe(withSession);
       assert.strictEqual(
         (yield* TestConsole.logLines).at(-1),
         testCase.expected,
@@ -1095,17 +1291,13 @@ it.effect("interrupt --json prints the decoded OrchestratorMcpThreadInterruptRes
       { threadId, runId: null, status: "no_active_run" },
     ] as const;
     let index = 0;
-    using _session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
-      Effect.succeed({
-        call: (tool) => {
-          if (tool !== "t3_thread_interrupt") return Effect.die(`unexpected ${tool} call`);
-          const next = responses[index++];
-          return next === undefined
-            ? Effect.die("extra t3_thread_interrupt call")
-            : Effect.succeed({ structuredContent: next });
-        },
-      }),
-    );
+    const withSession = provideToolSession((tool) => {
+      if (tool !== "t3_thread_interrupt") return Effect.die(`unexpected ${tool} call`);
+      const next = responses[index++];
+      return next === undefined
+        ? Effect.die("extra t3_thread_interrupt call")
+        : Effect.succeed({ structuredContent: next });
+    });
 
     for (const expected of responses) {
       yield* Command.runWith(threadCommand, { version: "0.0.0" })([
@@ -1114,7 +1306,7 @@ it.effect("interrupt --json prints the decoded OrchestratorMcpThreadInterruptRes
         "--json",
         "--base-dir",
         baseDir,
-      ]);
+      ]).pipe(withSession);
       assert.deepStrictEqual(JSON.parse(String((yield* TestConsole.logLines).at(-1))), expected);
     }
   }).pipe(Effect.scoped, Effect.provide(cliTestLayer)),
@@ -1123,9 +1315,7 @@ it.effect("interrupt --json prints the decoded OrchestratorMcpThreadInterruptRes
 it.effect("interrupt rejects an invalid thread id before opening a session", () =>
   Effect.gen(function* () {
     const baseDir = yield* makeRunningBaseDir("t3-thread-interrupt-invalid-");
-    using session = vi
-      .spyOn(McpBridge, "mcpToolSession")
-      .mockReturnValue(Effect.die("no session should open"));
+    let sessionOpens = 0;
 
     const before = (yield* TestConsole.errorLines).length;
     const error = yield* Command.runWith(threadCommand, { version: "0.0.0" })([
@@ -1133,7 +1323,13 @@ it.effect("interrupt rejects an invalid thread id before opening a session", () 
       "   ",
       "--base-dir",
       baseDir,
-    ]).pipe(Effect.flip);
+    ]).pipe(
+      Effect.provideService(ThreadToolSessionConnector, () => {
+        sessionOpens += 1;
+        return Effect.die("no session should open");
+      }),
+      Effect.flip,
+    );
 
     assert.strictEqual(error._tag, "ThreadUsageError");
     assert.strictEqual(error.message, "'   ' is not a thread id.");
@@ -1144,7 +1340,7 @@ it.effect("interrupt rejects an invalid thread id before opening a session", () 
     assert.deepStrictEqual((yield* TestConsole.errorLines).slice(before), [
       "'   ' is not a thread id.",
     ]);
-    assert.strictEqual(session.mock.calls.length, 0);
+    assert.strictEqual(sessionOpens, 0);
   }).pipe(Effect.scoped, Effect.provide(cliTestLayer)),
 );
 
@@ -1168,7 +1364,7 @@ it.effect("interrupt routes server and tool errors through reportThreadErrors", 
 
     const baseDir = yield* makeRunningBaseDir("t3-thread-interrupt-errors-");
     const cases: ReadonlyArray<{
-      readonly call: McpBridge.McpToolSession["call"];
+      readonly call: McpToolSession["call"];
       readonly tag: string;
       readonly message: string;
     }> = [
@@ -1193,7 +1389,7 @@ it.effect("interrupt routes server and tool errors through reportThreadErrors", 
       {
         call: () =>
           Effect.fail(
-            new McpBridge.AcpMcpBridgeError({
+            new AcpMcpBridgeError({
               message: "T3 Code MCP tools/call failed.",
               rpcError: { code: -32602, message: "Tool 't3_thread_interrupt' not found" },
             }),
@@ -1211,16 +1407,13 @@ it.effect("interrupt routes server and tool errors through reportThreadErrors", 
     ];
 
     for (const testCase of cases) {
-      using _session = vi
-        .spyOn(McpBridge, "mcpToolSession")
-        .mockReturnValue(Effect.succeed({ call: testCase.call }));
       const before = (yield* TestConsole.errorLines).length;
       const error = yield* Command.runWith(threadCommand, { version: "0.0.0" })([
         "interrupt",
         threadId,
         "--base-dir",
         baseDir,
-      ]).pipe(Effect.flip);
+      ]).pipe(provideToolSession(testCase.call), Effect.flip);
 
       assert.strictEqual(error._tag, testCase.tag);
       assert.strictEqual(error.message, testCase.message);
@@ -1299,20 +1492,16 @@ it.effect("send passes --mode (defaulting to queue) and formats each delivery ou
     ] as const;
 
     let index = 0;
-    using _session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
-      Effect.succeed({
-        call: (tool, args) => {
-          if (tool === "t3_pending_request") {
-            return Effect.succeed({ structuredContent: { requestIds: [] } });
-          }
-          calls.push({ tool, args });
-          const next = cases[index++];
-          return next === undefined
-            ? Effect.die(`unexpected ${tool} call`)
-            : Effect.succeed({ structuredContent: next.result });
-        },
-      }),
-    );
+    const withSession = provideToolSession((tool, args) => {
+      if (tool === "t3_pending_request") {
+        return Effect.succeed({ structuredContent: { requestIds: [] } });
+      }
+      calls.push({ tool, args });
+      const next = cases[index++];
+      return next === undefined
+        ? Effect.die(`unexpected ${tool} call`)
+        : Effect.succeed({ structuredContent: next.result });
+    });
 
     for (const testCase of cases) {
       yield* Command.runWith(threadCommand, { version: "0.0.0" })([
@@ -1322,7 +1511,7 @@ it.effect("send passes --mode (defaulting to queue) and formats each delivery ou
         ...testCase.flags,
         "--base-dir",
         baseDir,
-      ]);
+      ]).pipe(withSession);
       assert.strictEqual(
         (yield* TestConsole.logLines).at(-1),
         testCase.expectedLine,
@@ -1363,20 +1552,16 @@ it.effect("send --json prints the decoded result for each mode", () =>
     ] as const;
 
     let index = 0;
-    using _session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
-      Effect.succeed({
-        call: (tool, args) => {
-          if (tool === "t3_pending_request") {
-            return Effect.succeed({ structuredContent: { requestIds: [] } });
-          }
-          if (tool !== "t3_thread_send") return Effect.die(`unexpected ${tool} call`);
-          const next = cases[index++];
-          if (next === undefined) return Effect.die("extra t3_thread_send call");
-          assert.strictEqual(args.mode, next.mode);
-          return Effect.succeed({ structuredContent: next.result });
-        },
-      }),
-    );
+    const withSession = provideToolSession((tool, args) => {
+      if (tool === "t3_pending_request") {
+        return Effect.succeed({ structuredContent: { requestIds: [] } });
+      }
+      if (tool !== "t3_thread_send") return Effect.die(`unexpected ${tool} call`);
+      const next = cases[index++];
+      if (next === undefined) return Effect.die("extra t3_thread_send call");
+      assert.strictEqual(args.mode, next.mode);
+      return Effect.succeed({ structuredContent: next.result });
+    });
 
     for (const testCase of cases) {
       yield* Command.runWith(threadCommand, { version: "0.0.0" })([
@@ -1388,7 +1573,7 @@ it.effect("send --json prints the decoded result for each mode", () =>
         "--json",
         "--base-dir",
         baseDir,
-      ]);
+      ]).pipe(withSession);
       assert.deepStrictEqual(
         JSON.parse(String((yield* TestConsole.logLines).at(-1))),
         testCase.result,
@@ -1404,29 +1589,25 @@ it.effect("send --mode steer on an idle thread reports the server error cleanly"
     const serverMessage =
       'Thread thread-1 has no active turn to steer. Use mode: "auto" or "queue" to start a new turn.';
     const calls: Array<{ readonly tool: string; readonly args: Record<string, unknown> }> = [];
-    using _session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
-      Effect.succeed({
-        call: (tool, args) => {
-          if (tool === "t3_pending_request") {
-            return Effect.succeed({ structuredContent: { requestIds: [] } });
-          }
-          calls.push({ tool, args });
-          return Effect.succeed({
-            isError: true,
-            content: [
-              {
-                type: "text",
-                text: JSON.stringify({
-                  _tag: "OrchestratorMcpFailure",
-                  code: "thread_not_sendable",
-                  message: serverMessage,
-                }),
-              },
-            ],
-          });
-        },
-      }),
-    );
+    const withSession = provideToolSession((tool, args) => {
+      if (tool === "t3_pending_request") {
+        return Effect.succeed({ structuredContent: { requestIds: [] } });
+      }
+      calls.push({ tool, args });
+      return Effect.succeed({
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              _tag: "OrchestratorMcpFailure",
+              code: "thread_not_sendable",
+              message: serverMessage,
+            }),
+          },
+        ],
+      });
+    });
 
     const before = (yield* TestConsole.errorLines).length;
     const error = yield* Command.runWith(threadCommand, { version: "0.0.0" })([
@@ -1437,7 +1618,7 @@ it.effect("send --mode steer on an idle thread reports the server error cleanly"
       "steer",
       "--base-dir",
       baseDir,
-    ]).pipe(Effect.flip);
+    ]).pipe(withSession, Effect.flip);
 
     assert.strictEqual(error._tag, "ThreadToolFailedError");
     assert.strictEqual(error.message, serverMessage);
@@ -1458,93 +1639,89 @@ it.effect(
           const calls: Array<{ readonly tool: string; readonly args: Record<string, unknown> }> =
             [];
           let waitCalls = 0;
-          using _session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
-            Effect.succeed({
-              call: (tool, args) => {
-                calls.push({ tool, args });
-                if (tool === "t3_pending_request") {
-                  return Effect.succeed({ structuredContent: { requestIds: [] } });
-                }
-                if (tool === "t3_thread_wait") {
-                  waitCalls += 1;
-                  if (waitCalls === 1) {
-                    return Effect.succeed({
-                      structuredContent: {
-                        threadId,
-                        runId: idle ? null : runId,
-                        status: idle ? "idle" : "running",
-                        timedOut: !idle,
+          const withSession = provideToolSession((tool, args) => {
+            calls.push({ tool, args });
+            if (tool === "t3_pending_request") {
+              return Effect.succeed({ structuredContent: { requestIds: [] } });
+            }
+            if (tool === "t3_thread_wait") {
+              waitCalls += 1;
+              if (waitCalls === 1) {
+                return Effect.succeed({
+                  structuredContent: {
+                    threadId,
+                    runId: idle ? null : runId,
+                    status: idle ? "idle" : "running",
+                    timedOut: !idle,
+                  },
+                });
+              }
+              return Effect.succeed({
+                structuredContent: {
+                  threadId,
+                  runId,
+                  status: "completed",
+                  timedOut: false,
+                  ...(args.untilDelegatedWorkSettled
+                    ? { resultRun: { runId, status: "completed" } }
+                    : {}),
+                },
+              });
+            }
+            if (tool === "t3_thread_send") {
+              return Effect.succeed({
+                structuredContent: {
+                  threadId,
+                  messageId,
+                  runId,
+                  status: "running",
+                  delivery: idle ? "started" : "steered",
+                },
+              });
+            }
+            if (tool === "t3_thread_read") {
+              if (args.view === "messages") {
+                return Effect.succeed({
+                  structuredContent: {
+                    items: [
+                      {
+                        position: 0,
+                        itemId: "item-1",
+                        runId,
+                        messageId: null,
+                        type: "assistant_message",
+                        status: "completed",
+                        text: idle ? "Idle reply" : "Steered reply",
+                        updatedAt: "2026-01-01T00:00:00.000Z",
                       },
-                    });
-                  }
-                  return Effect.succeed({
-                    structuredContent: {
-                      threadId,
+                    ],
+                    nextPosition: 0,
+                    hasMore: false,
+                  },
+                });
+              }
+              return Effect.succeed({
+                structuredContent: {
+                  recentRuns: [
+                    {
                       runId,
+                      ordinal: 1,
                       status: "completed",
-                      timedOut: false,
-                      ...(args.untilDelegatedWorkSettled
-                        ? { resultRun: { runId, status: "completed" } }
-                        : {}),
+                      providerInstanceId: "codex",
+                      model: "test",
+                      requestedAt: "2026-01-01T00:00:00.000Z",
+                      startedAt: "2026-01-01T00:00:00.000Z",
+                      completedAt: "2026-01-01T00:00:01.000Z",
                     },
-                  });
-                }
-                if (tool === "t3_thread_send") {
-                  return Effect.succeed({
-                    structuredContent: {
-                      threadId,
-                      messageId,
-                      runId,
-                      status: "running",
-                      delivery: idle ? "started" : "steered",
-                    },
-                  });
-                }
-                if (tool === "t3_thread_read") {
-                  if (args.view === "messages") {
-                    return Effect.succeed({
-                      structuredContent: {
-                        items: [
-                          {
-                            position: 0,
-                            itemId: "item-1",
-                            runId,
-                            messageId: null,
-                            type: "assistant_message",
-                            status: "completed",
-                            text: idle ? "Idle reply" : "Steered reply",
-                            updatedAt: "2026-01-01T00:00:00.000Z",
-                          },
-                        ],
-                        nextPosition: 0,
-                        hasMore: false,
-                      },
-                    });
-                  }
-                  return Effect.succeed({
-                    structuredContent: {
-                      recentRuns: [
-                        {
-                          runId,
-                          ordinal: 1,
-                          status: "completed",
-                          providerInstanceId: "codex",
-                          model: "test",
-                          requestedAt: "2026-01-01T00:00:00.000Z",
-                          startedAt: "2026-01-01T00:00:00.000Z",
-                          completedAt: "2026-01-01T00:00:01.000Z",
-                        },
-                      ],
-                      items: [],
-                      nextPosition: null,
-                      hasMore: false,
-                    },
-                  });
-                }
-                return Effect.die(`unexpected ${tool} call`);
-              },
-            }),
-          );
+                  ],
+                  items: [],
+                  nextPosition: null,
+                  hasMore: false,
+                },
+              });
+            }
+            return Effect.die(`unexpected ${tool} call`);
+          });
 
           yield* Command.runWith(threadCommand, { version: "0.0.0" })([
             "send",
@@ -1555,7 +1732,7 @@ it.effect(
             "--wait",
             "--base-dir",
             baseDir,
-          ]);
+          ]).pipe(withSession);
 
           assert.strictEqual(
             (yield* TestConsole.logLines).at(-1),
@@ -1584,9 +1761,7 @@ it.effect(
 it.effect("send rejects an invalid --mode before opening a session", () =>
   Effect.gen(function* () {
     const baseDir = yield* makeRunningBaseDir("t3-thread-send-invalid-mode-");
-    using session = vi
-      .spyOn(McpBridge, "mcpToolSession")
-      .mockReturnValue(Effect.die("no session should open"));
+    let sessionOpens = 0;
 
     const error = yield* Command.runWith(threadCommand, { version: "0.0.0" })([
       "send",
@@ -1596,7 +1771,13 @@ it.effect("send rejects an invalid --mode before opening a session", () =>
       "bogus",
       "--base-dir",
       baseDir,
-    ]).pipe(Effect.flip);
+    ]).pipe(
+      Effect.provideService(ThreadToolSessionConnector, () => {
+        sessionOpens += 1;
+        return Effect.die("no session should open");
+      }),
+      Effect.flip,
+    );
 
     if (!CliError.isCliError(error) || error._tag !== "ShowHelp") {
       assert.fail(`Expected ShowHelp, got ${String(error)}`);
@@ -1607,7 +1788,7 @@ it.effect("send rejects an invalid --mode before opening a session", () =>
     }
     assert.strictEqual(flagError.option, "mode");
     assert.strictEqual(flagError.value, "bogus");
-    assert.strictEqual(session.mock.calls.length, 0);
+    assert.strictEqual(sessionOpens, 0);
   }).pipe(Effect.scoped, Effect.provide(cliTestLayer)),
 );
 
@@ -1630,22 +1811,18 @@ it.effect("archive and unarchive call t3_thread_organize and format text and jso
     const baseDir = yield* makeRunningBaseDir("t3-thread-archive-");
     const calls: Array<{ readonly tool: string; readonly args: Record<string, unknown> }> = [];
     let sequence = 10;
-    using _session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
-      Effect.succeed({
-        call: (tool, args) => {
-          calls.push({ tool, args });
-          sequence += 1;
-          return Effect.succeed({ structuredContent: { sequence } });
-        },
-      }),
-    );
+    const withSession = provideToolSession((tool, args) => {
+      calls.push({ tool, args });
+      sequence += 1;
+      return Effect.succeed({ structuredContent: { sequence } });
+    });
 
     yield* Command.runWith(threadCommand, { version: "0.0.0" })([
       "archive",
       threadId,
       "--base-dir",
       baseDir,
-    ]);
+    ]).pipe(withSession);
     assert.strictEqual((yield* TestConsole.logLines).at(-1), "Archived.");
 
     yield* Command.runWith(threadCommand, { version: "0.0.0" })([
@@ -1654,7 +1831,7 @@ it.effect("archive and unarchive call t3_thread_organize and format text and jso
       "--json",
       "--base-dir",
       baseDir,
-    ]);
+    ]).pipe(withSession);
     assert.deepStrictEqual(JSON.parse(String((yield* TestConsole.logLines).at(-1))), {
       threadId,
       archived: true,
@@ -1666,7 +1843,7 @@ it.effect("archive and unarchive call t3_thread_organize and format text and jso
       threadId,
       "--base-dir",
       baseDir,
-    ]);
+    ]).pipe(withSession);
     assert.strictEqual((yield* TestConsole.logLines).at(-1), "Unarchived.");
 
     yield* Command.runWith(threadCommand, { version: "0.0.0" })([
@@ -1675,7 +1852,7 @@ it.effect("archive and unarchive call t3_thread_organize and format text and jso
       "--json",
       "--base-dir",
       baseDir,
-    ]);
+    ]).pipe(withSession);
     assert.deepStrictEqual(JSON.parse(String((yield* TestConsole.logLines).at(-1))), {
       threadId,
       archived: false,
@@ -1696,22 +1873,18 @@ it.effect("delete calls t3_thread_delete and formats text and json output", () =
     const baseDir = yield* makeRunningBaseDir("t3-thread-delete-");
     const calls: Array<{ readonly tool: string; readonly args: Record<string, unknown> }> = [];
     let sequence = 20;
-    using _session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
-      Effect.succeed({
-        call: (tool, args) => {
-          calls.push({ tool, args });
-          sequence += 1;
-          return Effect.succeed({ structuredContent: { sequence } });
-        },
-      }),
-    );
+    const withSession = provideToolSession((tool, args) => {
+      calls.push({ tool, args });
+      sequence += 1;
+      return Effect.succeed({ structuredContent: { sequence } });
+    });
 
     yield* Command.runWith(threadCommand, { version: "0.0.0" })([
       "delete",
       threadId,
       "--base-dir",
       baseDir,
-    ]);
+    ]).pipe(withSession);
     assert.strictEqual((yield* TestConsole.logLines).at(-1), "Deleted.");
 
     yield* Command.runWith(threadCommand, { version: "0.0.0" })([
@@ -1720,7 +1893,7 @@ it.effect("delete calls t3_thread_delete and formats text and json output", () =
       "--json",
       "--base-dir",
       baseDir,
-    ]);
+    ]).pipe(withSession);
     assert.deepStrictEqual(JSON.parse(String((yield* TestConsole.logLines).at(-1))), {
       threadId,
       deleted: true,
@@ -1757,33 +1930,29 @@ it.effect("archive, unarchive, and delete report server refusals cleanly", () =>
         message: "Thread thread-1 is not archived. Archive it before deleting.",
       },
     ]) {
-      using _session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
-        Effect.succeed({
-          call: (tool) => {
-            assert.strictEqual(tool, testCase.tool);
-            return Effect.succeed({
-              isError: true,
-              content: [
-                {
-                  type: "text",
-                  text: JSON.stringify({
-                    _tag: "OrchestratorMcpFailure",
-                    code: testCase.code,
-                    message: testCase.message,
-                  }),
-                },
-              ],
-            });
-          },
-        }),
-      );
+      const withSession = provideToolSession((tool) => {
+        assert.strictEqual(tool, testCase.tool);
+        return Effect.succeed({
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                _tag: "OrchestratorMcpFailure",
+                code: testCase.code,
+                message: testCase.message,
+              }),
+            },
+          ],
+        });
+      });
       const before = (yield* TestConsole.errorLines).length;
       const error = yield* Command.runWith(threadCommand, { version: "0.0.0" })([
         testCase.subcommand,
         threadId,
         "--base-dir",
         baseDir,
-      ]).pipe(Effect.flip);
+      ]).pipe(withSession, Effect.flip);
       assert.strictEqual(error._tag, "ThreadToolFailedError");
       assert.strictEqual(error.message, testCase.message);
       assert.deepStrictEqual((yield* TestConsole.errorLines).slice(before), [testCase.message]);
@@ -1794,9 +1963,7 @@ it.effect("archive, unarchive, and delete report server refusals cleanly", () =>
 it.effect("archive, unarchive, and delete reject blank thread ids before opening a session", () =>
   Effect.gen(function* () {
     const baseDir = yield* makeRunningBaseDir("t3-thread-lifecycle-blank-");
-    using session = vi
-      .spyOn(McpBridge, "mcpToolSession")
-      .mockReturnValue(Effect.die("no session should open"));
+    let sessionOpens = 0;
 
     for (const subcommand of ["archive", "unarchive", "delete"] as const) {
       const error = yield* Command.runWith(threadCommand, { version: "0.0.0" })([
@@ -1804,10 +1971,16 @@ it.effect("archive, unarchive, and delete reject blank thread ids before opening
         "   ",
         "--base-dir",
         baseDir,
-      ]).pipe(Effect.flip);
+      ]).pipe(
+        Effect.provideService(ThreadToolSessionConnector, () => {
+          sessionOpens += 1;
+          return Effect.die("no session should open");
+        }),
+        Effect.flip,
+      );
       assert.strictEqual(error._tag, "ThreadUsageError");
     }
-    assert.strictEqual(session.mock.calls.length, 0);
+    assert.strictEqual(sessionOpens, 0);
   }).pipe(Effect.scoped, Effect.provide(cliTestLayer)),
 );
 

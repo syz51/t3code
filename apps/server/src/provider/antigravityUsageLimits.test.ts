@@ -90,10 +90,12 @@ describe("Antigravity usage limits", () => {
             DISPLAY: ":99",
             SSH_CONNECTION: "10.0.0.1 50000 10.0.0.2 22",
             AGY_ACP_FORCE_FILE_STORAGE: "1",
+            AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
           },
           script: [
             `[ "$HOME" = ${USER_HOME} ] || exit 8`,
             `[ -z "\${AGY_ACP_FORCE_FILE_STORAGE:-}" ] || exit 7`,
+            `[ -z "\${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}" ] || exit 7`,
             `[ -z "\${DISPLAY:-}" ] || exit 6`,
             `[ "$AGENT_BOARD_HOOKS" = "off" ] || exit 5`,
             `if [ "$1 $2" = "login --status" ]; then exit 1; fi`,
@@ -148,6 +150,58 @@ describe("Antigravity usage limits", () => {
         expect(yield* usage.accountEmail).toBe("person@x.com");
         yield* usage.clear;
         expect(yield* usage.accountEmail).toBeUndefined();
+      }).pipe(Effect.scoped),
+    );
+
+    // mise 2026.12 resolves a shim's tool from its data dir under $HOME and exits 1 when it is missing.
+    it.effect("reads usage when agy is a mise shim that needs the user's home", () =>
+      Effect.gen(function* () {
+        if (yield* HostProcess.isWindows) return;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const userHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-mise-home-" });
+        const installed = path.join(userHome, ".local/share/mise/installs/agy/1.5.30/bin/agy");
+        yield* fs.makeDirectory(path.dirname(installed), { recursive: true });
+        yield* fs.writeFileString(
+          installed,
+          [
+            "#!/bin/sh",
+            `if [ "$1 $2" = "login --status" ]; then exit 1; fi`,
+            `[ "$1 $2" = "usage --json" ] || exit 9`,
+            `printf '%s' ${shellQuote(JSON.stringify(USAGE_OUTPUT))}`,
+          ].join("\n"),
+        );
+        yield* fs.chmod(installed, 0o755);
+        const mise = path.join(userHome, ".local/bin/mise");
+        yield* fs.makeDirectory(path.dirname(mise), { recursive: true });
+        yield* fs.writeFileString(
+          mise,
+          [
+            "#!/bin/sh",
+            `tool="\${MISE_DATA_DIR:-$HOME/.local/share/mise}/installs/agy/1.5.30/bin/agy"`,
+            `if [ "$(basename "$0")" = mise ]; then [ "$1 $2" = "which agy" ] && [ -x "$tool" ] && echo "$tool" && exit 0; exit 1; fi`,
+            `[ -x "$tool" ] || { echo "mise ERROR agy is not a valid shim." >&2; exit 1; }`,
+            `exec "$tool" "$@"`,
+          ].join("\n"),
+        );
+        yield* fs.chmod(mise, 0o755);
+        const shim = path.join(userHome, ".local/share/mise/shims/agy");
+        yield* fs.makeDirectory(path.dirname(shim), { recursive: true });
+        yield* fs.symlink(mise, shim);
+
+        const profileDirectory = path.join(userHome, "profile");
+        const usage = yield* makeAntigravityUsageProbe({
+          profileDirectory,
+          authMethod: "oauth-personal",
+          environment: {
+            PATH: `${path.dirname(shim)}:${path.dirname(mise)}:/usr/bin:/bin`,
+            HOME: userHome,
+          },
+          executable: Effect.succeed({ executablePath: shim, version: "1.5.30" }),
+        });
+        const limits = yield* usage.probe;
+        expect(limits.unavailable).toBeUndefined();
+        expect(limits.windows).toHaveLength(3);
       }).pipe(Effect.scoped),
     );
 
