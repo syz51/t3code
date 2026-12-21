@@ -237,7 +237,13 @@ function delegatedCompletionNotification(
           groups.map(({ group, count: n, labels }, index) => {
             const subject =
               index === 0 && !partial ? ` delegated ${n === 1 ? "task" : "tasks"}` : "";
-            return `${n}${subject} ${groupVerb(group, n)}${labels.length === 0 ? "" : ` (${labels.join(", ")})`}`;
+            const phrase =
+              group === "completed"
+                ? n === 1
+                  ? "turn ended"
+                  : "turns ended"
+                : groupVerb(group, n);
+            return `${n}${subject} ${phrase}${labels.length === 0 ? "" : ` (${labels.join(", ")})`}`;
           }),
         )}`
       : `${count} ${pluralPhrase}${groups[0]?.labels.length ? `: ${groups[0].labels.join(", ")}` : ""}`;

@@ -2230,11 +2230,16 @@ export const layerWithOptions = (
         function* (): Effect.fn.Return<void> {
           const idle = [...(yield* Ref.get(sessions)).values()]
             .filter((entry) => entry.busyTurns.size === 0)
-            .sort((left, right) => left.lastActiveMs - right.lastActiveMs);
+            .sort(
+              (left, right) =>
+                Number(isViewed(left)) - Number(isViewed(right)) ||
+                left.lastActiveMs - right.lastActiveMs,
+            );
           const settledBefore = (yield* Clock.currentTimeMillis) - IDLE_TRIM_GRACE_MS;
           let excess = idle.length - maxIdleSessions;
           for (const entry of idle) {
-            if (excess <= 0 || entry.lastActiveMs > settledBefore) break;
+            if (excess <= 0) break;
+            if (entry.lastActiveMs > settledBefore) continue;
             if (
               entry.idleFiber === null ||
               (yield* probePendingBackgroundWork(entry.runtime, true)) ||

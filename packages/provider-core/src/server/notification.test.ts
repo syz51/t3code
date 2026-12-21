@@ -140,7 +140,7 @@ describe("notificationTurnItem", () => {
     assert.deepInclude(notificationTurnItem(userMessage, delivery(["a", "b", "c"]), mixed), {
       outcome: "failed",
       summary:
-        "1 delegated task failed (Review src/math.ts) and 2 finished (Write tests, Update docs)",
+        "1 delegated task failed (Review src/math.ts) and 2 turns ended (Write tests, Update docs)",
     });
     assert.deepInclude(
       notificationTurnItem(userMessage, delivery(["a", "b"]), [
@@ -149,7 +149,7 @@ describe("notificationTurnItem", () => {
       ]),
       {
         summary:
-          "2 of 3 delegated tasks: 1 failed (Review src/math.ts) and 1 finished (Write tests)",
+          "2 of 3 delegated tasks: 1 failed (Review src/math.ts) and 1 turn ended (Write tests)",
       },
     );
   });

@@ -8790,16 +8790,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (command.restartContinuationOfRunId !== undefined) {
       const source = projection.runs.find((run) => run.id === command.restartContinuationOfRunId);
       const now = yield* DateTime.now;
+      const rateLimited =
+        source !== undefined &&
+        failedOnRateLimit(source, projection.turnItems, DateTime.toEpochMillis(now));
       if (
         !source ||
         !(
           isRestartContinuationSource(source, projection.providerTurns) ||
           continuationFailedBeforePrompt(source, projection.providerTurns) ||
-          failedOnRateLimit(
-            source,
-            projection.turnItems,
-            DateTime.toEpochMillis(yield* DateTime.now),
-          )
+          rateLimited
         ) ||
         projection.thread.providerInstanceId !== source.providerInstanceId ||
         projection.runs.some(
@@ -8822,7 +8821,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
           source,
           now,
-          isRestartNoteSource(source, projection.providerTurns),
+          rateLimited || isRestartNoteSource(source, projection.providerTurns),
         ) !== undefined ||
         (yield* stopReachedRun(command, command.threadId, source.id))
       ) {

@@ -647,6 +647,7 @@ export const makeWithSource = Effect.fn("AgentAwarenessRelay.makeWithSource")(fu
   // the environment's, so its deadline stays.
   const forgetLink = Effect.suspend(() => {
     linkGeneration += 1;
+    forgetPublishSettings();
     pendingRemovals.clear();
     pausedThreads.clear();
     return Effect.all(

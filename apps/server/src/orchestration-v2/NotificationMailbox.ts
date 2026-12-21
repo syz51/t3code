@@ -11,8 +11,8 @@ import type { ProviderAdapterSessionRuntime } from "@t3tools/provider-core/serve
 
 export function delegatedCompletionText(taskIds: ReadonlyArray<string>): string {
   return taskIds.length === 1
-    ? `Delegated task finished. Read the result with task_status ${JSON.stringify({ taskId: taskIds[0] })}`
-    : `Delegated tasks finished. Call task_status once per taskId in ${JSON.stringify(taskIds)}`;
+    ? `Delegated task turn ended. Read the result with task_status ${JSON.stringify({ taskId: taskIds[0] })}`
+    : `Delegated tasks turns ended. Call task_status once per taskId in ${JSON.stringify(taskIds)}`;
 }
 
 type PromptMessage =

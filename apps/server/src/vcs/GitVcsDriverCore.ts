@@ -1028,6 +1028,17 @@ function isTransientFetchNetworkFailure(stderr: string): boolean {
   );
 }
 
+// Covers a low-speed abort triggered by our own http.lowSpeedLimit/http.lowSpeedTime config.
+function isLowSpeedAbort(stderr: string): boolean {
+  return stderr
+    .split(/\r?\n/)
+    .some((line) =>
+      /^(?:error: RPC failed; curl \d+ |fatal: unable to access .+: )Operation too slow\b/i.test(
+        line.trim(),
+      ),
+    );
+}
+
 // Covers a stalled or dropped HTTP(S) transfer, not a refused connection or an HTTP status.
 function isHttpTransferFailure(stderr: string): boolean {
   return stderr
@@ -11021,8 +11032,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           if (result.exitCode === 0) return Effect.succeed(result);
           // A fetch that lost a ref to another fetch (say, the status poll) or a
           // stalled socket succeeds on a rerun. The low-speed limit also aborts a
-          // remote that is slow but alive, so the one rerun drops it.
-          if (isRefLockFailure(result.stderr) || isHttpTransferFailure(result.stderr)) {
+          // remote that is slow but alive, so the one rerun drops it. Transient
+          // network errors are retried with backoff by the outer Effect.retry loop.
+          if (
+            isRefLockFailure(result.stderr) ||
+            isLowSpeedAbort(result.stderr) ||
+            (isHttpTransferFailure(result.stderr) && !isTransientFetchNetworkFailure(result.stderr))
+          ) {
             return run(options.env);
           }
           return Effect.succeed(result);
