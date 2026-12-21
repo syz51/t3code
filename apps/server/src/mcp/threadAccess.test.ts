@@ -1,10 +1,15 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
+  CommandId,
   EnvironmentId,
+  EventId,
   MessageId,
   NodeId,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadShell,
+  ProjectId,
   ProviderInstanceId,
   ProviderThreadId,
   RunAttemptId,
@@ -15,8 +20,15 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { threadShellFromProjection } from "../orchestration-v2/ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
 import {
@@ -44,25 +56,51 @@ const client: McpInvocationContext.McpInvocationScope = {
 const linksHint =
   "Thread ids belong to one environment: for a thread on a linked one, find it with `t3_environment_links` and pass its `environmentId` to a tool that takes one.";
 
-const readBare = (
-  existing: ReadonlyArray<OrchestrationV2ThreadShell | ThreadId>,
-  scope: McpInvocationContext.McpInvocationScope = client,
-  threadId: ThreadId = bareId,
-) => {
-  const shells = existing.map((shell) =>
-    typeof shell === "string" ? liveThreadShell(shell) : shell,
-  );
-  return readThread(threadId).pipe(
-    Effect.flip,
-    Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
-    Effect.provide(
-      Layer.mock(ThreadManagement.ThreadManagementService)({
-        getThreadShell: (threadId) =>
-          Effect.succeed(shells.find((shell) => shell.id === threadId) ?? null),
-      }),
+const makeThreadsLayer = () => {
+  const layerDatabase = SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer));
+  const layerOrchestrator = Layer.mergeAll(
+    layerDatabase,
+    ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layer), Layer.provide(layerDatabase)),
+    ProviderReplayHarness.layerWithRegistry(
+      { name: "thread-access" },
+      ProviderAdapterRegistry.layerFromAdapters([]),
+      { databaseLayer: layerDatabase, runEffectWorker: false },
     ),
   );
+  return ThreadManagement.layer.pipe(
+    Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
+    Layer.provideMerge(Layer.merge(layerOrchestrator, ServerSettings.layerTest())),
+  );
 };
+
+const readBare = (
+  existing: ReadonlyArray<ThreadId>,
+  scope: McpInvocationContext.McpInvocationScope = client,
+  threadId: ThreadId = bareId,
+) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    for (const [index, id] of existing.entries()) {
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create:${index}:${id}`),
+        threadId: id,
+        projectId: ProjectId.make("project:thread-access"),
+        title: id,
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+    }
+    return yield* readThread(threadId).pipe(Effect.flip);
+  }).pipe(
+    Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+    Effect.provide(makeThreadsLayer()),
+  );
 
 it.effect("points a bare uuid at the mcp: thread it belongs to", () =>
   Effect.gen(function* () {
@@ -190,6 +228,8 @@ it.effect(
   "assertLiveCaller verifies queued run ownership so another provider's queued run cannot revive a stale caller",
   () =>
     Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threads = yield* ThreadManagement.ThreadManagementService;
       const threadId = ThreadId.make("thread:queued-owner");
       const baseShell: OrchestrationV2ThreadShell = {
         ...liveThreadShell(threadId, { activeRunId: null }),
@@ -206,32 +246,60 @@ it.effect(
           providerInstanceId: claudeInstanceId,
         },
       };
-      const checkWithRun = (run: OrchestrationV2Run) => {
-        const shell = threadShellFromProjection({
-          ...idleThreadProjection(baseShell),
-          runs: [run],
+      let eventOrdinal = 0;
+      const seedRuns = (id: ThreadId, runs: ReadonlyArray<OrchestrationV2Run>) =>
+        Effect.gen(function* () {
+          const shell: OrchestrationV2ThreadShell = { ...baseShell, id };
+          yield* projections.apply({
+            id: EventId.make(`thread:${++eventOrdinal}`),
+            type: "thread.created",
+            threadId: id,
+            occurredAt: requestedAt,
+            payload: idleThreadProjection(shell).thread,
+          });
+          for (const run of runs) {
+            yield* projections.apply({
+              id: EventId.make(`run:${++eventOrdinal}`),
+              type: "run.updated",
+              threadId: id,
+              runId: run.id,
+              occurredAt: requestedAt,
+              payload: run,
+            });
+          }
+          return threadShellFromProjection({
+            ...idleThreadProjection(shell),
+            runs,
+          });
         });
-        const threads = ThreadManagement.ThreadManagementService.of({
-          getProjectThreadRecords: () =>
-            Effect.succeed({
-              ...idleThreadProjection(baseShell),
-              runs: [run],
-            }),
-        } as unknown as ThreadManagement.ThreadManagementService["Service"]);
-        return assertLiveCaller({
-          caller: shell,
-          scope,
-          threads,
-          limits: { runtimeMode: shell.runtimeMode, interactionMode: shell.interactionMode },
-        });
-      };
+      const scopeFor = (id: ThreadId): McpInvocationContext.McpInvocationScope => ({
+        ...scope,
+        thread: { ...scope.thread!, threadId: id },
+      });
 
       // Unheld queued wake run for the same provider passes.
-      yield* checkWithRun(makeRun(threadId, { id: queuedRunId, status: "queued" }));
+      const ownQueuedId = ThreadId.make("thread:queued-owner:own");
+      const ownQueuedShell = yield* seedRuns(ownQueuedId, [
+        makeRun(ownQueuedId, { id: queuedRunId, status: "queued" }),
+      ]);
+      yield* assertLiveCaller({
+        caller: ownQueuedShell,
+        scope: scopeFor(ownQueuedId),
+        threads,
+        limits: {
+          runtimeMode: ownQueuedShell.runtimeMode,
+          interactionMode: ownQueuedShell.interactionMode,
+        },
+      });
 
       // A run that transitioned from queued to running before the run check still passes.
+      const transitionedId = ThreadId.make("thread:queued-owner:transitioned");
+      yield* seedRuns(transitionedId, [
+        makeRun(transitionedId, { id: queuedRunId, status: "running", startedAt: requestedAt }),
+      ]);
       const shellStillQueued: OrchestrationV2ThreadShell = {
         ...baseShell,
+        id: transitionedId,
         status: "queued",
         latestRunId: queuedRunId,
         latestRunRequestedAt: requestedAt,
@@ -239,16 +307,8 @@ it.effect(
       };
       yield* assertLiveCaller({
         caller: shellStillQueued,
-        scope,
-        threads: ThreadManagement.ThreadManagementService.of({
-          getProjectThreadRecords: () =>
-            Effect.succeed({
-              ...idleThreadProjection(baseShell),
-              runs: [
-                makeRun(threadId, { id: queuedRunId, status: "running", startedAt: requestedAt }),
-              ],
-            }),
-        } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+        scope: scopeFor(transitionedId),
+        threads,
         limits: {
           runtimeMode: shellStillQueued.runtimeMode,
           interactionMode: shellStillQueued.interactionMode,
@@ -256,33 +316,25 @@ it.effect(
       });
 
       // Another provider queued a run behind Claude's queued wake run: Claude still passes.
-      const claudeQueued = makeRun(threadId, {
+      const multiQueuedId = ThreadId.make("thread:queued-owner:multi");
+      const claudeQueued = makeRun(multiQueuedId, {
         id: RunId.make("run:claude-wake"),
         ordinal: 2,
         status: "queued",
       });
-      const codexQueuedBehind = makeRun(threadId, {
+      const codexQueuedBehind = makeRun(multiQueuedId, {
         id: RunId.make("run:codex-followup"),
         ordinal: 3,
         status: "queued",
         providerInstanceId: codexInstanceId,
         modelSelection: { instanceId: codexInstanceId, model: "gpt-5" },
       });
-      const multiQueuedShell = threadShellFromProjection({
-        ...idleThreadProjection(baseShell),
-        runs: [claudeQueued, codexQueuedBehind],
-      });
+      const multiQueuedShell = yield* seedRuns(multiQueuedId, [claudeQueued, codexQueuedBehind]);
       expect(multiQueuedShell.latestRunId).toBe(codexQueuedBehind.id);
       yield* assertLiveCaller({
         caller: multiQueuedShell,
-        scope,
-        threads: ThreadManagement.ThreadManagementService.of({
-          getProjectThreadRecords: () =>
-            Effect.succeed({
-              ...idleThreadProjection(baseShell),
-              runs: [claudeQueued, codexQueuedBehind],
-            }),
-        } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+        scope: scopeFor(multiQueuedId),
+        threads,
         limits: {
           runtimeMode: multiQueuedShell.runtimeMode,
           interactionMode: multiQueuedShell.interactionMode,
@@ -290,34 +342,42 @@ it.effect(
       });
 
       // Another provider queued a run while thread.providerInstanceId still names Claude.
-      const foreignQueuedError = yield* checkWithRun(
-        makeRun(threadId, {
+      const foreignQueuedId = ThreadId.make("thread:queued-owner:foreign");
+      const foreignShell = yield* seedRuns(foreignQueuedId, [
+        makeRun(foreignQueuedId, {
           id: queuedRunId,
           status: "queued",
           providerInstanceId: codexInstanceId,
           modelSelection: { instanceId: codexInstanceId, model: "gpt-5" },
         }),
-      ).pipe(Effect.flip);
+      ]);
+      const foreignQueuedError = yield* assertLiveCaller({
+        caller: foreignShell,
+        scope: scopeFor(foreignQueuedId),
+        threads,
+        limits: {
+          runtimeMode: foreignShell.runtimeMode,
+          interactionMode: foreignShell.interactionMode,
+        },
+      }).pipe(Effect.flip);
       expect(foreignQueuedError.code).toBe("parent_not_active");
 
       // A held queued run cannot revive a stale caller even if a stale shell reported status queued.
+      const heldQueuedId = ThreadId.make("thread:queued-owner:held");
+      yield* seedRuns(heldQueuedId, [
+        makeRun(heldQueuedId, { id: queuedRunId, status: "queued", queueHeld: true }),
+      ]);
       const heldError = yield* assertLiveCaller({
-        caller: shellStillQueued,
-        scope,
-        threads: ThreadManagement.ThreadManagementService.of({
-          getProjectThreadRecords: () =>
-            Effect.succeed({
-              ...idleThreadProjection(baseShell),
-              runs: [makeRun(threadId, { id: queuedRunId, status: "queued", queueHeld: true })],
-            }),
-        } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+        caller: { ...shellStillQueued, id: heldQueuedId },
+        scope: scopeFor(heldQueuedId),
+        threads,
         limits: {
           runtimeMode: shellStillQueued.runtimeMode,
           interactionMode: shellStillQueued.interactionMode,
         },
       }).pipe(Effect.flip);
       expect(heldError.code).toBe("parent_not_active");
-    }),
+    }).pipe(Effect.provide(makeThreadsLayer())),
 );
 
 it.effect("tells callers when an environmentId was passed as threadId", () =>

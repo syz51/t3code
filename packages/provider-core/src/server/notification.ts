@@ -216,21 +216,41 @@ function delegatedCompletionNotification(
       summary: `Delegated task${label === undefined ? "" : ` "${label}"`} ${verb}`,
     };
   }
-  const labels = reports.flatMap((report) => reportLabel(report.label) ?? []);
-  const count =
-    delegatedByRun > taskIds.length
-      ? `${taskIds.length} of ${delegatedByRun}`
-      : `${taskIds.length}`;
+  const groups = OUTCOME_GROUPS.flatMap((group) => {
+    const members = reports.filter(
+      (report) => (report.outcome === "unknown" ? "completed" : report.outcome) === group,
+    );
+    const labels = members.flatMap((report) => reportLabel(report.label) ?? []);
+    return members.length === 0 ? [] : [{ group, count: members.length, labels }];
+  });
+  const partial = delegatedByRun > taskIds.length;
+  const count = partial ? `${taskIds.length} of ${delegatedByRun}` : `${taskIds.length}`;
   const pluralPhrase =
     outcome === "failed"
       ? "delegated tasks failed"
       : outcome === "cancelled"
         ? "delegated tasks stopped"
         : "delegated task turns ended";
+  const summary =
+    groups.length > 1
+      ? `${partial ? `${count} delegated tasks: ` : ""}${joinNames(
+          groups.map(({ group, count: n, labels }, index) => {
+            const subject =
+              index === 0 && !partial ? ` delegated ${n === 1 ? "task" : "tasks"}` : "";
+            const phrase =
+              group === "completed"
+                ? n === 1
+                  ? "turn ended"
+                  : "turns ended"
+                : groupVerb(group, n);
+            return `${n}${subject} ${phrase}${labels.length === 0 ? "" : ` (${labels.join(", ")})`}`;
+          }),
+        )}`
+      : `${count} ${pluralPhrase}${groups[0]?.labels.length ? `: ${groups[0].labels.join(", ")}` : ""}`;
   return {
     source: { kind: "delegated_task", taskIds },
     outcome,
-    summary: `${count} ${pluralPhrase}${labels.length === 0 ? "" : `: ${labels.join(", ")}`}`,
+    summary,
   };
 }
 
