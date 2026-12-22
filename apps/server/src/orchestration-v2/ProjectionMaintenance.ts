@@ -1264,7 +1264,10 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
                     OR json_extract(task.payload_json, '$.parked') = 1
                   )
                 )
-                OR json_extract(parent.payload_json, '$.settledAt') IS NULL
+                OR (
+                  json_extract(parent.payload_json, '$.settledAt') IS NULL
+                  AND parent.thread_id NOT IN (SELECT thread_id FROM settled_subagent_lineage)
+                )
               )
           )
           AND NOT EXISTS (
@@ -1272,6 +1275,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             WHERE parent.thread_id = json_extract(thread.payload_json, '$.lineage.parentThreadId')
               AND parent.deleted_at IS NULL
               AND json_extract(parent.payload_json, '$.settledAt') IS NULL
+              AND parent.thread_id NOT IN (SELECT thread_id FROM settled_subagent_lineage)
           )
         `;
       // Checked only for matched >=14d candidates so idle passes never scan messages or turn items.
@@ -1326,6 +1330,27 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             FROM orchestration_v2_projection_threads AS child
             WHERE child.deleted_at IS NULL
               AND json_extract(child.payload_json, '$.lineage.parentThreadId') IS NOT NULL
+          ),
+          -- Legacy subagent threads may lack their own settledAt even after their owning root settled.
+          settled_subagent_lineage(thread_id, depth) AS (
+            SELECT child.thread_id, 1
+            FROM orchestration_v2_projection_threads AS child
+            JOIN orchestration_v2_projection_threads AS parent
+              ON parent.thread_id = json_extract(child.payload_json, '$.lineage.parentThreadId')
+            WHERE child.deleted_at IS NULL
+              AND json_extract(child.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+              AND (
+                parent.deleted_at IS NOT NULL
+                OR json_extract(parent.payload_json, '$.settledAt') IS NOT NULL
+              )
+            UNION ALL
+            SELECT child.thread_id, anc.depth + 1
+            FROM settled_subagent_lineage AS anc
+            JOIN orchestration_v2_projection_threads AS child
+              ON json_extract(child.payload_json, '$.lineage.parentThreadId') = anc.thread_id
+            WHERE anc.depth < 8
+              AND child.deleted_at IS NULL
+              AND json_extract(child.payload_json, '$.lineage.relationshipToParent') = 'subagent'
           )
         `;
       // Re-scan after expiring leaves so settled automated parents whose only live children just
@@ -1338,7 +1363,10 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             FROM orchestration_v2_projection_threads AS thread
             WHERE thread.deleted_at IS NULL
               AND thread.updated_at < ${cutoffIso}
-              AND json_extract(thread.payload_json, '$.settledAt') IS NOT NULL
+              AND (
+                json_extract(thread.payload_json, '$.settledAt') IS NOT NULL
+                OR thread.thread_id IN (SELECT thread_id FROM settled_subagent_lineage)
+              )
               AND ${automatedThreadFilter}
               AND thread.thread_id NOT IN (
                 SELECT thread_id FROM referenced_sources WHERE thread_id IS NOT NULL
@@ -1373,7 +1401,10 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
                   WHERE thread.thread_id IN ${sql.in(batch)}
                     AND thread.deleted_at IS NULL
                     AND thread.updated_at < ${cutoffIso}
-                    AND json_extract(thread.payload_json, '$.settledAt') IS NOT NULL
+                    AND (
+                      json_extract(thread.payload_json, '$.settledAt') IS NOT NULL
+                      OR thread.thread_id IN (SELECT thread_id FROM settled_subagent_lineage)
+                    )
                     AND ${automatedThreadFilter}
                     AND thread.thread_id NOT IN (
                       SELECT thread_id FROM referenced_sources WHERE thread_id IS NOT NULL

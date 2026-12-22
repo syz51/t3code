@@ -2181,6 +2181,142 @@ it.effect(
 );
 
 it.effect(
+  "expires nested >=14d unsettled legacy subagents whose owning root is settled while keeping unsettled top-level mcp and unsettled-root subagents",
+  () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const sql = yield* SqlClient.SqlClient;
+      const createdAt = yield* DateTime.now;
+
+      const settledRootId = ThreadId.make("thread:legacy-settled-root");
+      const legacyDelegatedId = ThreadId.make("thread:delegated-task:legacy-oct");
+      const legacyProviderGrandchildId = ThreadId.make("thread:provider:codex:legacy-oct");
+      const unsettledRootId = ThreadId.make("thread:legacy-unsettled-root");
+      const unsettledRootChildId = ThreadId.make("thread:delegated-task:under-unsettled-root");
+      const unsettledTopLevelMcpId = ThreadId.make("mcp:unsettled-top-level");
+
+      for (const thread of [
+        {
+          ...makeThread(settledRootId, createdAt),
+          settledOverride: "settled" as const,
+          settledAt: createdAt,
+        },
+        // Unsettled legacy delegated task under settled root.
+        {
+          ...makeThread(legacyDelegatedId, createdAt),
+          lineage: {
+            rootThreadId: settledRootId,
+            parentThreadId: settledRootId,
+            relationshipToParent: "subagent" as const,
+          },
+        },
+        // Unsettled legacy provider subagent under the unsettled legacy delegated task.
+        {
+          ...makeThread(legacyProviderGrandchildId, createdAt),
+          lineage: {
+            rootThreadId: settledRootId,
+            parentThreadId: legacyDelegatedId,
+            relationshipToParent: "subagent" as const,
+          },
+        },
+        // Unsettled root + its unsettled subagent must both stay protected.
+        makeThread(unsettledRootId, createdAt),
+        {
+          ...makeThread(unsettledRootChildId, createdAt),
+          lineage: {
+            rootThreadId: unsettledRootId,
+            parentThreadId: unsettledRootId,
+            relationshipToParent: "subagent" as const,
+          },
+        },
+        // Top-level unsettled mcp: thread (not a subagent) must stay protected.
+        makeThread(unsettledTopLevelMcpId, createdAt),
+      ]) {
+        yield* writeThread(thread, createdAt);
+      }
+
+      const writeCompletedSubagent = (input: {
+        readonly id: string;
+        readonly parentThreadId: ThreadId;
+        readonly childThreadId: ThreadId;
+        readonly origin: "app_owned" | "provider_native";
+      }) =>
+        sink.write({
+          events: [
+            {
+              id: EventId.make(`e:legacy-sub:${input.id}`),
+              type: "subagent.updated",
+              threadId: input.parentThreadId,
+              occurredAt: createdAt,
+              payload: {
+                id: NodeId.make(`node:legacy-sub:${input.id}`),
+                threadId: input.parentThreadId,
+                runId: null,
+                parentNodeId: NodeId.make(`node:legacy-root:${input.id}`),
+                origin: input.origin,
+                createdBy: "agent",
+                driver: providerDriver,
+                providerInstanceId,
+                providerThreadId: null,
+                childThreadId: input.childThreadId,
+                nativeTaskRef: null,
+                prompt: "Legacy task",
+                title: "Legacy subagent",
+                model: null,
+                status: "completed",
+                result: "Done",
+                startedAt: createdAt,
+                completedAt: createdAt,
+                updatedAt: createdAt,
+              },
+            },
+          ],
+        });
+
+      yield* writeCompletedSubagent({
+        id: "delegated",
+        parentThreadId: settledRootId,
+        childThreadId: legacyDelegatedId,
+        origin: "app_owned",
+      });
+      yield* writeCompletedSubagent({
+        id: "provider-grandchild",
+        parentThreadId: legacyDelegatedId,
+        childThreadId: legacyProviderGrandchildId,
+        origin: "provider_native",
+      });
+      yield* writeCompletedSubagent({
+        id: "under-unsettled-root",
+        parentThreadId: unsettledRootId,
+        childThreadId: unsettledRootChildId,
+        origin: "app_owned",
+      });
+
+      yield* TestClock.adjust("15 days");
+      const pass = yield* maintenance.pruneEventStore();
+      assert.isAbove(pass.purgedRowCount, 0);
+
+      for (const purgedId of [legacyProviderGrandchildId, legacyDelegatedId]) {
+        assert.equal(yield* contentRowCount(purgedId), 0, `expected purged: ${purgedId}`);
+        const row = yield* sql<{ readonly deleted_at: string | null }>`
+          SELECT deleted_at FROM orchestration_v2_projection_threads WHERE thread_id = ${purgedId}
+        `;
+        assert.isNotNull(row[0]?.deleted_at ?? null);
+      }
+
+      for (const keptId of [
+        settledRootId,
+        unsettledRootId,
+        unsettledRootChildId,
+        unsettledTopLevelMcpId,
+      ]) {
+        assert.isAbove(yield* contentRowCount(keptId), 0, `expected kept: ${keptId}`);
+      }
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
   "rechecks referenced_sources inside expireAgedAutomatedThreads so a concurrent run-fork blocks expiration",
   () =>
     Effect.gen(function* () {
