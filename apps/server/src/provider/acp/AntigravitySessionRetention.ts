@@ -728,8 +728,18 @@ const makeForStateDir = Effect.fn("AntigravitySessionRetention.make")(function* 
             SELECT 1 FROM orchestration_v2_projection_subagents AS task
             JOIN orchestration_v2_projection_threads AS parent ON parent.thread_id = task.thread_id
             WHERE task.child_thread_id = thread.thread_id
-              AND task.status IN ('idle', 'pending', 'running', 'waiting')
               AND parent.deleted_at IS NULL
+              AND (
+                task.status IN ('pending', 'running', 'waiting')
+                OR (
+                  task.status = 'idle'
+                  AND (
+                    task.origin <> 'provider_native'
+                    OR json_extract(task.payload_json, '$.parked') = 1
+                    OR json_extract(parent.payload_json, '$.settledAt') IS NULL
+                  )
+                )
+              )
           ) AS has_active_parent_task
         FROM orchestration_v2_projection_threads AS thread
         WHERE thread.thread_id IN ${sql.in(batch)}

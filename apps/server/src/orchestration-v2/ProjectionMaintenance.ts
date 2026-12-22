@@ -1234,7 +1234,21 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           AND NOT EXISTS (
             SELECT 1 FROM orchestration_v2_projection_subagents AS owned_task
             WHERE owned_task.thread_id = thread.thread_id
-              AND owned_task.status IN ('idle', 'pending', 'running', 'waiting')
+              AND (
+                owned_task.status IN ('pending', 'running', 'waiting')
+                OR (
+                  owned_task.status = 'idle'
+                  AND (
+                    owned_task.origin <> 'provider_native'
+                    OR json_extract(owned_task.payload_json, '$.parked') = 1
+                    OR EXISTS (
+                      SELECT 1 FROM orchestration_v2_projection_threads AS child
+                      WHERE child.thread_id = owned_task.child_thread_id
+                        AND child.deleted_at IS NULL
+                    )
+                  )
+                )
+              )
           )
           AND NOT EXISTS (
             SELECT 1 FROM orchestration_v2_projection_subagents AS task
@@ -1242,7 +1256,14 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             WHERE task.child_thread_id = thread.thread_id
               AND parent.deleted_at IS NULL
               AND (
-                task.status IN ('idle', 'pending', 'running', 'waiting')
+                task.status IN ('pending', 'running', 'waiting')
+                OR (
+                  task.status = 'idle'
+                  AND (
+                    task.origin <> 'provider_native'
+                    OR json_extract(task.payload_json, '$.parked') = 1
+                  )
+                )
                 OR json_extract(parent.payload_json, '$.settledAt') IS NULL
               )
           )
@@ -1307,66 +1328,77 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
               AND json_extract(child.payload_json, '$.lineage.parentThreadId') IS NOT NULL
           )
         `;
-      const candidates = yield* sql<{ readonly thread_id: string }>`
-          ${protectedThreadsCte}
-          SELECT thread.thread_id
-          FROM orchestration_v2_projection_threads AS thread
-          WHERE thread.deleted_at IS NULL
-            AND thread.updated_at < ${cutoffIso}
-            AND json_extract(thread.payload_json, '$.settledAt') IS NOT NULL
-            AND ${automatedThreadFilter}
-            AND thread.thread_id NOT IN (
-              SELECT thread_id FROM referenced_sources WHERE thread_id IS NOT NULL
-            )
-            AND thread.thread_id NOT IN (
-              SELECT thread_id FROM live_parents WHERE thread_id IS NOT NULL
-            )
-            AND ${automatedThreadGuards}
-          ORDER BY thread.updated_at ASC, thread.thread_id ASC
-        `.pipe(NodeSqliteClient.readOnly);
-      yield* betweenPages;
-
-      for (let start = 0; start < candidates.length; start += PURGE_BATCH_SIZE) {
-        const batch = candidates.slice(start, start + PURGE_BATCH_SIZE).map((row) => row.thread_id);
-        yield* sql.withTransaction(
-          Effect.gen(function* () {
-            const expired = yield* sql<{ readonly thread_id: string }>`
-                ${protectedThreadsCte}
-                UPDATE orchestration_v2_projection_threads AS thread
-                SET
-                  deleted_at = ${nowIso},
-                  updated_at = ${nowIso},
-                  payload_json = json_set(
-                    payload_json,
-                    '$.deletedAt', ${nowIso},
-                    '$.updatedAt', ${nowIso}
-                  )
-                WHERE thread.thread_id IN ${sql.in(batch)}
-                  AND thread.deleted_at IS NULL
-                  AND thread.updated_at < ${cutoffIso}
-                  AND json_extract(thread.payload_json, '$.settledAt') IS NOT NULL
-                  AND ${automatedThreadFilter}
-                  AND thread.thread_id NOT IN (
-                    SELECT thread_id FROM referenced_sources WHERE thread_id IS NOT NULL
-                  )
-                  AND thread.thread_id NOT IN (
-                    SELECT thread_id FROM live_parents WHERE thread_id IS NOT NULL
-                  )
-                  AND ${automatedThreadGuards}
-                  AND ${attachmentGuards}
-                RETURNING thread_id
-              `;
-            if (expired.length === 0) return;
-            const expiredIds = expired.map((row) => row.thread_id);
-            yield* sql`
-                UPDATE projection_threads
-                SET deleted_at = COALESCE(deleted_at, ${nowIso})
-                WHERE thread_id IN ${sql.in(expiredIds)}
-              `;
-          }),
-        );
-        yield* Effect.yieldNow;
+      // Re-scan after expiring leaves so settled automated parents whose only live children just
+      // expired can also expire in the same maintenance pass.
+      const MAX_EXPIRE_ROUNDS = 4;
+      for (let round = 0; round < MAX_EXPIRE_ROUNDS; round += 1) {
+        const candidates = yield* sql<{ readonly thread_id: string }>`
+            ${protectedThreadsCte}
+            SELECT thread.thread_id
+            FROM orchestration_v2_projection_threads AS thread
+            WHERE thread.deleted_at IS NULL
+              AND thread.updated_at < ${cutoffIso}
+              AND json_extract(thread.payload_json, '$.settledAt') IS NOT NULL
+              AND ${automatedThreadFilter}
+              AND thread.thread_id NOT IN (
+                SELECT thread_id FROM referenced_sources WHERE thread_id IS NOT NULL
+              )
+              AND thread.thread_id NOT IN (
+                SELECT thread_id FROM live_parents WHERE thread_id IS NOT NULL
+              )
+              AND ${automatedThreadGuards}
+            ORDER BY thread.updated_at ASC, thread.thread_id ASC
+          `.pipe(NodeSqliteClient.readOnly);
         yield* betweenPages;
+        if (candidates.length === 0) break;
+
+        let expiredInRound = 0;
+        for (let start = 0; start < candidates.length; start += PURGE_BATCH_SIZE) {
+          const batch = candidates
+            .slice(start, start + PURGE_BATCH_SIZE)
+            .map((row) => row.thread_id);
+          expiredInRound += yield* sql.withTransaction(
+            Effect.gen(function* () {
+              const expired = yield* sql<{ readonly thread_id: string }>`
+                  ${protectedThreadsCte}
+                  UPDATE orchestration_v2_projection_threads AS thread
+                  SET
+                    deleted_at = ${nowIso},
+                    updated_at = ${nowIso},
+                    payload_json = json_set(
+                      payload_json,
+                      '$.deletedAt', ${nowIso},
+                      '$.updatedAt', ${nowIso}
+                    )
+                  WHERE thread.thread_id IN ${sql.in(batch)}
+                    AND thread.deleted_at IS NULL
+                    AND thread.updated_at < ${cutoffIso}
+                    AND json_extract(thread.payload_json, '$.settledAt') IS NOT NULL
+                    AND ${automatedThreadFilter}
+                    AND thread.thread_id NOT IN (
+                      SELECT thread_id FROM referenced_sources WHERE thread_id IS NOT NULL
+                    )
+                    AND thread.thread_id NOT IN (
+                      SELECT thread_id FROM live_parents WHERE thread_id IS NOT NULL
+                    )
+                    AND ${automatedThreadGuards}
+                    AND ${attachmentGuards}
+                  RETURNING thread_id
+                `;
+              if (expired.length === 0) return 0;
+              const expiredIds = expired.map((row) => row.thread_id);
+              yield* sql`
+                  UPDATE projection_threads
+                  SET deleted_at = COALESCE(deleted_at, ${nowIso})
+                  WHERE thread_id IN ${sql.in(expiredIds)}
+                `;
+              return expired.length;
+            }),
+          );
+          yield* Effect.yieldNow;
+          yield* betweenPages;
+        }
+        if (expiredInRound === 0) break;
       }
     });
 
@@ -1484,8 +1516,18 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           SELECT 1 FROM orchestration_v2_projection_subagents AS task
           JOIN orchestration_v2_projection_threads AS parent ON parent.thread_id = task.thread_id
           WHERE task.child_thread_id = thread.thread_id
-            AND task.status IN ('idle', 'pending', 'running', 'waiting')
             AND parent.deleted_at IS NULL
+            AND (
+              task.status IN ('pending', 'running', 'waiting')
+              OR (
+                task.status = 'idle'
+                AND (
+                  task.origin <> 'provider_native'
+                  OR json_extract(task.payload_json, '$.parked') = 1
+                  OR json_extract(parent.payload_json, '$.settledAt') IS NULL
+                )
+              )
+            )
         )
         -- The delete's own purge always runs; the sweep only takes threads with something left.
         AND ${

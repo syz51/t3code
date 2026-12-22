@@ -933,3 +933,204 @@ it.effect(
       }
     }).pipe(Effect.provide(baseLayer)),
 );
+
+it.effect(
+  "releases deleted provider_native idle subagent sessions when parent is settled while keeping unsettled, parked, and app_owned idle children protected",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const sql = yield* SqlClient.SqlClient;
+      const config = yield* ServerConfig.ServerConfig;
+      yield* TestClock.setTime(NOW_MS);
+
+      const settledParentSessionId = "50000000-0000-4000-8000-000000000001";
+      const nativeIdleChildSessionId = "50000000-0000-4000-8000-000000000002";
+      const unsettledParentSessionId = "50000000-0000-4000-8000-000000000003";
+      const nativeIdleUnsettledChildSessionId = "50000000-0000-4000-8000-000000000004";
+      const appOwnedParentSessionId = "50000000-0000-4000-8000-000000000005";
+      const appOwnedIdleChildSessionId = "50000000-0000-4000-8000-000000000006";
+      const parkedParentSessionId = "50000000-0000-4000-8000-000000000007";
+      const parkedChildSessionId = "50000000-0000-4000-8000-000000000008";
+
+      const settledTime = DateTime.formatIso(DateTime.makeUnsafe(NOW_MS - 15 * DAY_MS));
+
+      // 1. Settled interactive parent (>7d) with a deleted provider_native idle child -> child session removed.
+      const settledParent = yield* seedSessionFiles({
+        stateDir: config.stateDir,
+        sessionId: settledParentSessionId,
+      });
+      const nativeIdleChild = yield* seedSessionFiles({
+        stateDir: config.stateDir,
+        sessionId: nativeIdleChildSessionId,
+      });
+      yield* insertThreadRow({
+        threadId: "interactive-settled-parent",
+        nativeSessionId: settledParentSessionId,
+        updatedAtMs: NOW_MS - 15 * DAY_MS,
+        settledAtMs: NOW_MS - 15 * DAY_MS,
+      });
+      yield* insertThreadRow({
+        threadId: "thread:subagent:deleted-native-idle",
+        nativeSessionId: nativeIdleChildSessionId,
+        updatedAtMs: NOW_MS - 15 * DAY_MS,
+        settledAtMs: NOW_MS - 15 * DAY_MS,
+        deletedAtMs: NOW_MS - HOUR_MS,
+        relationshipToParent: "subagent",
+      });
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_subagents (
+          subagent_id, thread_id, parent_node_id, child_thread_id, provider, origin, status, updated_at, payload_json
+        ) VALUES (
+          'sub:native-idle-settled',
+          'interactive-settled-parent',
+          'node:parent-1',
+          'thread:subagent:deleted-native-idle',
+          'antigravity',
+          'provider_native',
+          'idle',
+          ${settledTime},
+          '{}'
+        )
+      `;
+
+      // 2. Unsettled parent with a deleted provider_native idle child -> child session protected via has_active_parent_task.
+      const unsettledParent = yield* seedSessionFiles({
+        stateDir: config.stateDir,
+        sessionId: unsettledParentSessionId,
+      });
+      const nativeIdleUnsettledChild = yield* seedSessionFiles({
+        stateDir: config.stateDir,
+        sessionId: nativeIdleUnsettledChildSessionId,
+      });
+      yield* insertThreadRow({
+        threadId: "interactive-unsettled-parent",
+        nativeSessionId: unsettledParentSessionId,
+        updatedAtMs: NOW_MS - 15 * DAY_MS,
+        settledAtMs: null,
+      });
+      yield* insertThreadRow({
+        threadId: "thread:subagent:deleted-native-idle-unsettled",
+        nativeSessionId: nativeIdleUnsettledChildSessionId,
+        updatedAtMs: NOW_MS - 15 * DAY_MS,
+        settledAtMs: NOW_MS - 15 * DAY_MS,
+        deletedAtMs: NOW_MS - HOUR_MS,
+        relationshipToParent: "subagent",
+      });
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_subagents (
+          subagent_id, thread_id, parent_node_id, child_thread_id, provider, origin, status, updated_at, payload_json
+        ) VALUES (
+          'sub:native-idle-unsettled',
+          'interactive-unsettled-parent',
+          'node:parent-2',
+          'thread:subagent:deleted-native-idle-unsettled',
+          'antigravity',
+          'provider_native',
+          'idle',
+          ${settledTime},
+          '{}'
+        )
+      `;
+
+      // 3. Settled parent with a deleted app_owned idle child -> child session protected via has_active_parent_task.
+      yield* seedSessionFiles({
+        stateDir: config.stateDir,
+        sessionId: appOwnedParentSessionId,
+      });
+      const appOwnedIdleChild = yield* seedSessionFiles({
+        stateDir: config.stateDir,
+        sessionId: appOwnedIdleChildSessionId,
+      });
+      yield* insertThreadRow({
+        threadId: "interactive-settled-parent-app-owned",
+        nativeSessionId: appOwnedParentSessionId,
+        updatedAtMs: NOW_MS - 15 * DAY_MS,
+        settledAtMs: NOW_MS - 15 * DAY_MS,
+      });
+      yield* insertThreadRow({
+        threadId: "thread:subagent:deleted-app-owned-idle",
+        nativeSessionId: appOwnedIdleChildSessionId,
+        updatedAtMs: NOW_MS - 15 * DAY_MS,
+        settledAtMs: NOW_MS - 15 * DAY_MS,
+        deletedAtMs: NOW_MS - HOUR_MS,
+        relationshipToParent: "subagent",
+      });
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_subagents (
+          subagent_id, thread_id, parent_node_id, child_thread_id, provider, origin, status, updated_at, payload_json
+        ) VALUES (
+          'sub:app-owned-idle',
+          'interactive-settled-parent-app-owned',
+          'node:parent-3',
+          'thread:subagent:deleted-app-owned-idle',
+          'antigravity',
+          'app_owned',
+          'idle',
+          ${settledTime},
+          '{}'
+        )
+      `;
+
+      // 4. Settled parent with a deleted parked provider_native idle child -> child session stays protected.
+      yield* seedSessionFiles({
+        stateDir: config.stateDir,
+        sessionId: parkedParentSessionId,
+      });
+      const parkedChild = yield* seedSessionFiles({
+        stateDir: config.stateDir,
+        sessionId: parkedChildSessionId,
+      });
+      yield* insertThreadRow({
+        threadId: "interactive-settled-parent-parked",
+        nativeSessionId: parkedParentSessionId,
+        updatedAtMs: NOW_MS - 15 * DAY_MS,
+        settledAtMs: NOW_MS - 15 * DAY_MS,
+      });
+      yield* insertThreadRow({
+        threadId: "thread:subagent:deleted-parked-native-idle",
+        nativeSessionId: parkedChildSessionId,
+        updatedAtMs: NOW_MS - 15 * DAY_MS,
+        settledAtMs: NOW_MS - 15 * DAY_MS,
+        deletedAtMs: NOW_MS - HOUR_MS,
+        relationshipToParent: "subagent",
+      });
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_subagents (
+          subagent_id, thread_id, parent_node_id, child_thread_id, provider, origin, status, updated_at, payload_json
+        ) VALUES (
+          'sub:native-idle-parked',
+          'interactive-settled-parent-parked',
+          'node:parent-4',
+          'thread:subagent:deleted-parked-native-idle',
+          'antigravity',
+          'provider_native',
+          'idle',
+          ${settledTime},
+          '{"parked":true}'
+        )
+      `;
+
+      const retentionLayer = AntigravitySessionRetention.layer.pipe(
+        Layer.provide(
+          Layer.succeed(AntigravitySessionRetention.OpenFileProbe, () =>
+            Effect.succeed(new Set<string>()),
+          ),
+        ),
+        Layer.provide(
+          Layer.succeed(AntigravitySessionRetention.UsageArchiver, () => Effect.succeed(true)),
+        ),
+      );
+
+      yield* AntigravitySessionRetention.AntigravitySessionRetention.pipe(
+        Effect.flatMap((service) => service.pruneSessions()),
+        Effect.provide(retentionLayer),
+      );
+
+      assert.isFalse(yield* fs.exists(settledParent.dbPath));
+      assert.isFalse(yield* fs.exists(nativeIdleChild.dbPath));
+      assert.isTrue(yield* fs.exists(unsettledParent.dbPath));
+      assert.isTrue(yield* fs.exists(nativeIdleUnsettledChild.dbPath));
+      assert.isTrue(yield* fs.exists(appOwnedIdleChild.dbPath));
+      assert.isTrue(yield* fs.exists(parkedChild.dbPath));
+    }).pipe(Effect.provide(baseLayer)),
+);
