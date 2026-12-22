@@ -1902,6 +1902,242 @@ it.effect(
 );
 
 it.effect(
+  "expires and purges >=14d settled provider_native idle subagents and their settled automated parents while keeping guarded cases",
+  () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const sql = yield* SqlClient.SqlClient;
+      const createdAt = yield* DateTime.now;
+
+      const settledBase = (id: ThreadId, overrides: Partial<OrchestrationV2AppThread> = {}) =>
+        ({
+          ...makeThread(id, createdAt),
+          settledOverride: "settled",
+          settledAt: createdAt,
+          ...overrides,
+        }) satisfies OrchestrationV2AppThread;
+
+      const interactiveParentId = ThreadId.make("thread:interactive-native-parent");
+      const nativeIdleChildId = ThreadId.make("thread:subagent:native-idle-child");
+      const mcpParentId = ThreadId.make("mcp:native-idle-parent");
+      const mcpNativeIdleChildId = ThreadId.make("thread:subagent:mcp-native-idle-child");
+      const unsettledParentId = ThreadId.make("thread:unsettled-native-parent");
+      const nativeIdleUnsettledChildId = ThreadId.make("thread:subagent:native-idle-unsettled");
+      const appOwnedParentId = ThreadId.make("mcp:app-owned-idle-parent");
+      const appOwnedIdleChildId = ThreadId.make("thread:subagent:app-owned-idle-child");
+      const runningParentId = ThreadId.make("mcp:native-running-parent");
+      const nativeRunningChildId = ThreadId.make("thread:subagent:native-running-child");
+      const mcpWithFreshChildId = ThreadId.make("mcp:parent-with-fresh-child");
+      const freshNativeChildId = ThreadId.make("thread:subagent:fresh-native-child");
+      const deletedUnsettledParentChildId = ThreadId.make(
+        "thread:subagent:deleted-unsettled-parent-child",
+      );
+
+      const threads: ReadonlyArray<OrchestrationV2AppThread> = [
+        settledBase(interactiveParentId),
+        settledBase(nativeIdleChildId, {
+          lineage: {
+            rootThreadId: interactiveParentId,
+            parentThreadId: interactiveParentId,
+            relationshipToParent: "subagent",
+          },
+        }),
+        settledBase(mcpParentId),
+        settledBase(mcpNativeIdleChildId, {
+          lineage: {
+            rootThreadId: mcpParentId,
+            parentThreadId: mcpParentId,
+            relationshipToParent: "subagent",
+          },
+        }),
+        makeThread(unsettledParentId, createdAt),
+        settledBase(nativeIdleUnsettledChildId, {
+          lineage: {
+            rootThreadId: unsettledParentId,
+            parentThreadId: unsettledParentId,
+            relationshipToParent: "subagent",
+          },
+        }),
+        settledBase(deletedUnsettledParentChildId, {
+          lineage: {
+            rootThreadId: unsettledParentId,
+            parentThreadId: unsettledParentId,
+            relationshipToParent: "subagent",
+          },
+          deletedAt: createdAt,
+        }),
+        settledBase(appOwnedParentId),
+        settledBase(appOwnedIdleChildId, {
+          lineage: {
+            rootThreadId: appOwnedParentId,
+            parentThreadId: appOwnedParentId,
+            relationshipToParent: "subagent",
+          },
+        }),
+        settledBase(runningParentId),
+        settledBase(nativeRunningChildId, {
+          lineage: {
+            rootThreadId: runningParentId,
+            parentThreadId: runningParentId,
+            relationshipToParent: "subagent",
+          },
+        }),
+        settledBase(mcpWithFreshChildId),
+      ];
+
+      for (const thread of threads) {
+        yield* writeThread(thread, createdAt);
+      }
+
+      const writeSubagent = (input: {
+        readonly id: string;
+        readonly parentThreadId: ThreadId;
+        readonly childThreadId: ThreadId;
+        readonly origin: "provider_native" | "app_owned";
+        readonly status: "idle" | "running";
+        readonly at: DateTime.Utc;
+      }) =>
+        sink.write({
+          events: [
+            {
+              id: EventId.make(`e:subagent:${input.id}`),
+              type: "subagent.updated",
+              threadId: input.parentThreadId,
+              occurredAt: input.at,
+              payload: {
+                id: NodeId.make(`node:subagent:${input.id}`),
+                threadId: input.parentThreadId,
+                runId: null,
+                parentNodeId: NodeId.make(`node:root:${input.id}`),
+                origin: input.origin,
+                createdBy: "agent",
+                driver: ProviderDriverKind.make("antigravity"),
+                providerInstanceId: ProviderInstanceId.make("antigravity"),
+                providerThreadId: null,
+                childThreadId: input.childThreadId,
+                nativeTaskRef: null,
+                prompt: "Inspect codebase",
+                title: "Subagent",
+                model: null,
+                status: input.status,
+                result: null,
+                startedAt: input.at,
+                completedAt: null,
+                updatedAt: input.at,
+              },
+            },
+          ],
+        });
+
+      yield* writeSubagent({
+        id: "native-idle-interactive",
+        parentThreadId: interactiveParentId,
+        childThreadId: nativeIdleChildId,
+        origin: "provider_native",
+        status: "idle",
+        at: createdAt,
+      });
+      yield* writeSubagent({
+        id: "native-idle-mcp",
+        parentThreadId: mcpParentId,
+        childThreadId: mcpNativeIdleChildId,
+        origin: "provider_native",
+        status: "idle",
+        at: createdAt,
+      });
+      yield* writeSubagent({
+        id: "native-idle-unsettled",
+        parentThreadId: unsettledParentId,
+        childThreadId: nativeIdleUnsettledChildId,
+        origin: "provider_native",
+        status: "idle",
+        at: createdAt,
+      });
+      yield* writeSubagent({
+        id: "native-idle-deleted-unsettled",
+        parentThreadId: unsettledParentId,
+        childThreadId: deletedUnsettledParentChildId,
+        origin: "provider_native",
+        status: "idle",
+        at: createdAt,
+      });
+      yield* writeSubagent({
+        id: "app-owned-idle",
+        parentThreadId: appOwnedParentId,
+        childThreadId: appOwnedIdleChildId,
+        origin: "app_owned",
+        status: "idle",
+        at: createdAt,
+      });
+      yield* writeSubagent({
+        id: "native-running",
+        parentThreadId: runningParentId,
+        childThreadId: nativeRunningChildId,
+        origin: "provider_native",
+        status: "running",
+        at: createdAt,
+      });
+
+      // Add a fresh (<14d) settled provider_native idle child under mcpWithFreshChildId at day 10.
+      yield* TestClock.adjust("10 days");
+      const day10 = yield* DateTime.now;
+      yield* writeThread(
+        {
+          ...makeThread(freshNativeChildId, day10),
+          settledOverride: "settled",
+          settledAt: day10,
+          lineage: {
+            rootThreadId: mcpWithFreshChildId,
+            parentThreadId: mcpWithFreshChildId,
+            relationshipToParent: "subagent",
+          },
+        },
+        day10,
+      );
+      yield* writeSubagent({
+        id: "fresh-native-idle",
+        parentThreadId: mcpWithFreshChildId,
+        childThreadId: freshNativeChildId,
+        origin: "provider_native",
+        status: "idle",
+        at: day10,
+      });
+
+      // Advance to day 15: original threads are >=14d old; freshNativeChildId is 5d old.
+      yield* TestClock.adjust("5 days");
+      const pass = yield* maintenance.pruneEventStore();
+      assert.isAbove(pass.purgedRowCount, 0);
+
+      // Settled >=14d provider_native idle children AND their settled automated parent expire & purge in one pass.
+      for (const purgedId of [nativeIdleChildId, mcpNativeIdleChildId, mcpParentId]) {
+        assert.equal(yield* contentRowCount(purgedId), 0, `expected purged: ${purgedId}`);
+        const row = yield* sql<{ readonly deleted_at: string | null }>`
+          SELECT deleted_at FROM orchestration_v2_projection_threads WHERE thread_id = ${purgedId}
+        `;
+        assert.isNotNull(row[0]?.deleted_at ?? null, `expected deleted_at: ${purgedId}`);
+      }
+
+      // Guarded threads stay intact: interactive parent, unsettled-parent child, already-deleted child
+      // of unsettled parent, app_owned idle child/parent, running native child/parent, and parent of <14d child.
+      for (const keptId of [
+        interactiveParentId,
+        unsettledParentId,
+        nativeIdleUnsettledChildId,
+        deletedUnsettledParentChildId,
+        appOwnedParentId,
+        appOwnedIdleChildId,
+        runningParentId,
+        nativeRunningChildId,
+        mcpWithFreshChildId,
+        freshNativeChildId,
+      ]) {
+        assert.isAbove(yield* contentRowCount(keptId), 0, `expected kept: ${keptId}`);
+      }
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
   "rechecks referenced_sources inside expireAgedAutomatedThreads so a concurrent run-fork blocks expiration",
   () =>
     Effect.gen(function* () {
