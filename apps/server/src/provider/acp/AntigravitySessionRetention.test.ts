@@ -935,7 +935,7 @@ it.effect(
 );
 
 it.effect(
-  "releases deleted provider_native idle subagent sessions when parent is settled while keeping unsettled and app_owned idle children protected",
+  "releases deleted provider_native idle subagent sessions when parent is settled while keeping unsettled, parked, and app_owned idle children protected",
   () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -949,6 +949,8 @@ it.effect(
       const nativeIdleUnsettledChildSessionId = "50000000-0000-4000-8000-000000000004";
       const appOwnedParentSessionId = "50000000-0000-4000-8000-000000000005";
       const appOwnedIdleChildSessionId = "50000000-0000-4000-8000-000000000006";
+      const parkedParentSessionId = "50000000-0000-4000-8000-000000000007";
+      const parkedChildSessionId = "50000000-0000-4000-8000-000000000008";
 
       const settledTime = DateTime.formatIso(DateTime.makeUnsafe(NOW_MS - 15 * DAY_MS));
 
@@ -987,11 +989,11 @@ it.effect(
           'provider_native',
           'idle',
           ${settledTime},
-          ${JSON.stringify({ childSessionId: nativeIdleChildSessionId })}
+          '{}'
         )
       `;
 
-      // 2. Unsettled parent with a deleted provider_native idle child -> child session stays protected.
+      // 2. Unsettled parent with a deleted provider_native idle child -> child session protected via has_active_parent_task.
       const unsettledParent = yield* seedSessionFiles({
         stateDir: config.stateDir,
         sessionId: unsettledParentSessionId,
@@ -1026,11 +1028,11 @@ it.effect(
           'provider_native',
           'idle',
           ${settledTime},
-          ${JSON.stringify({ childSessionId: nativeIdleUnsettledChildSessionId })}
+          '{}'
         )
       `;
 
-      // 3. Settled parent with a deleted app_owned idle child -> child session stays protected.
+      // 3. Settled parent with a deleted app_owned idle child -> child session protected via has_active_parent_task.
       yield* seedSessionFiles({
         stateDir: config.stateDir,
         sessionId: appOwnedParentSessionId,
@@ -1065,7 +1067,46 @@ it.effect(
           'app_owned',
           'idle',
           ${settledTime},
-          ${JSON.stringify({ childSessionId: appOwnedIdleChildSessionId })}
+          '{}'
+        )
+      `;
+
+      // 4. Settled parent with a deleted parked provider_native idle child -> child session stays protected.
+      yield* seedSessionFiles({
+        stateDir: config.stateDir,
+        sessionId: parkedParentSessionId,
+      });
+      const parkedChild = yield* seedSessionFiles({
+        stateDir: config.stateDir,
+        sessionId: parkedChildSessionId,
+      });
+      yield* insertThreadRow({
+        threadId: "interactive-settled-parent-parked",
+        nativeSessionId: parkedParentSessionId,
+        updatedAtMs: NOW_MS - 15 * DAY_MS,
+        settledAtMs: NOW_MS - 15 * DAY_MS,
+      });
+      yield* insertThreadRow({
+        threadId: "thread:subagent:deleted-parked-native-idle",
+        nativeSessionId: parkedChildSessionId,
+        updatedAtMs: NOW_MS - 15 * DAY_MS,
+        settledAtMs: NOW_MS - 15 * DAY_MS,
+        deletedAtMs: NOW_MS - HOUR_MS,
+        relationshipToParent: "subagent",
+      });
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_subagents (
+          subagent_id, thread_id, parent_node_id, child_thread_id, provider, origin, status, updated_at, payload_json
+        ) VALUES (
+          'sub:native-idle-parked',
+          'interactive-settled-parent-parked',
+          'node:parent-4',
+          'thread:subagent:deleted-parked-native-idle',
+          'antigravity',
+          'provider_native',
+          'idle',
+          ${settledTime},
+          '{"parked":true}'
         )
       `;
 
@@ -1090,5 +1131,6 @@ it.effect(
       assert.isTrue(yield* fs.exists(unsettledParent.dbPath));
       assert.isTrue(yield* fs.exists(nativeIdleUnsettledChild.dbPath));
       assert.isTrue(yield* fs.exists(appOwnedIdleChild.dbPath));
+      assert.isTrue(yield* fs.exists(parkedChild.dbPath));
     }).pipe(Effect.provide(baseLayer)),
 );

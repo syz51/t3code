@@ -735,6 +735,7 @@ const makeForStateDir = Effect.fn("AntigravitySessionRetention.make")(function* 
                   task.status = 'idle'
                   AND (
                     task.origin <> 'provider_native'
+                    OR json_extract(task.payload_json, '$.parked') = 1
                     OR json_extract(parent.payload_json, '$.settledAt') IS NULL
                   )
                 )

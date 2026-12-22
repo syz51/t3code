@@ -1240,6 +1240,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
                   owned_task.status = 'idle'
                   AND (
                     owned_task.origin <> 'provider_native'
+                    OR json_extract(owned_task.payload_json, '$.parked') = 1
                     OR EXISTS (
                       SELECT 1 FROM orchestration_v2_projection_threads AS child
                       WHERE child.thread_id = owned_task.child_thread_id
@@ -1256,7 +1257,13 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
               AND parent.deleted_at IS NULL
               AND (
                 task.status IN ('pending', 'running', 'waiting')
-                OR (task.status = 'idle' AND task.origin <> 'provider_native')
+                OR (
+                  task.status = 'idle'
+                  AND (
+                    task.origin <> 'provider_native'
+                    OR json_extract(task.payload_json, '$.parked') = 1
+                  )
+                )
                 OR json_extract(parent.payload_json, '$.settledAt') IS NULL
               )
           )
@@ -1516,6 +1523,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
                 task.status = 'idle'
                 AND (
                   task.origin <> 'provider_native'
+                  OR json_extract(task.payload_json, '$.parked') = 1
                   OR json_extract(parent.payload_json, '$.settledAt') IS NULL
                 )
               )

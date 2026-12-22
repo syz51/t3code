@@ -1930,6 +1930,9 @@ it.effect(
       const nativeRunningChildId = ThreadId.make("thread:subagent:native-running-child");
       const mcpWithFreshChildId = ThreadId.make("mcp:parent-with-fresh-child");
       const freshNativeChildId = ThreadId.make("thread:subagent:fresh-native-child");
+      const parkedParentId = ThreadId.make("mcp:parked-swarm-parent");
+      const parkedChildId = ThreadId.make("thread:subagent:parked-swarm-child");
+      const deletedParkedChildId = ThreadId.make("thread:subagent:deleted-parked-swarm-child");
       const deletedUnsettledParentChildId = ThreadId.make(
         "thread:subagent:deleted-unsettled-parent-child",
       );
@@ -1984,6 +1987,22 @@ it.effect(
           },
         }),
         settledBase(mcpWithFreshChildId),
+        settledBase(parkedParentId),
+        settledBase(parkedChildId, {
+          lineage: {
+            rootThreadId: parkedParentId,
+            parentThreadId: parkedParentId,
+            relationshipToParent: "subagent",
+          },
+        }),
+        settledBase(deletedParkedChildId, {
+          lineage: {
+            rootThreadId: parkedParentId,
+            parentThreadId: parkedParentId,
+            relationshipToParent: "subagent",
+          },
+          deletedAt: createdAt,
+        }),
       ];
 
       for (const thread of threads) {
@@ -2078,6 +2097,27 @@ it.effect(
         status: "running",
         at: createdAt,
       });
+      yield* writeSubagent({
+        id: "native-parked",
+        parentThreadId: parkedParentId,
+        childThreadId: parkedChildId,
+        origin: "provider_native",
+        status: "idle",
+        at: createdAt,
+      });
+      yield* writeSubagent({
+        id: "native-deleted-parked",
+        parentThreadId: parkedParentId,
+        childThreadId: deletedParkedChildId,
+        origin: "provider_native",
+        status: "idle",
+        at: createdAt,
+      });
+      yield* sql`
+        UPDATE orchestration_v2_projection_subagents
+        SET payload_json = json_set(payload_json, '$.parked', json('true'))
+        WHERE subagent_id IN ('node:subagent:native-parked', 'node:subagent:native-deleted-parked')
+      `;
 
       // Add a fresh (<14d) settled provider_native idle child under mcpWithFreshChildId at day 10.
       yield* TestClock.adjust("10 days");
@@ -2131,6 +2171,9 @@ it.effect(
         nativeRunningChildId,
         mcpWithFreshChildId,
         freshNativeChildId,
+        parkedParentId,
+        parkedChildId,
+        deletedParkedChildId,
       ]) {
         assert.isAbove(yield* contentRowCount(keptId), 0, `expected kept: ${keptId}`);
       }
