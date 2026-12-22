@@ -2181,6 +2181,319 @@ it.effect(
 );
 
 it.effect(
+  "expires nested >=14d unsettled legacy subagents under settled or deleted roots while keeping unsettled-root, active-intermediate, idle-grandchild, and top-level mcp threads",
+  () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const sql = yield* SqlClient.SqlClient;
+      const createdAt = yield* DateTime.now;
+
+      const settledRootId = ThreadId.make("thread:legacy-settled-root");
+      const legacyDelegatedId = ThreadId.make("thread:delegated-task:legacy-oct");
+      const legacyProviderGrandchildId = ThreadId.make("thread:provider:codex:legacy-oct");
+      const deletedRootId = ThreadId.make("thread:legacy-deleted-root");
+      const deletedRootChildId = ThreadId.make("thread:delegated-task:under-deleted-root");
+
+      const unsettledRootId = ThreadId.make("thread:legacy-unsettled-root");
+      const settledMidUnderUnsettledRootId = ThreadId.make("thread:delegated-task:settled-mid");
+      const leafUnderSettledMidId = ThreadId.make("thread:provider:codex:under-settled-mid");
+      const deletedMidUnderUnsettledRootId = ThreadId.make("thread:delegated-task:deleted-mid");
+      const leafUnderDeletedMidId = ThreadId.make("thread:provider:codex:under-deleted-mid");
+
+      const activeOverrideMidId = ThreadId.make("thread:delegated-task:active-override-mid");
+      const leafUnderActiveOverrideMidId = ThreadId.make(
+        "thread:provider:codex:under-active-override",
+      );
+      const pinnedMidId = ThreadId.make("thread:delegated-task:pinned-mid");
+      const leafUnderPinnedMidId = ThreadId.make("thread:provider:codex:under-pinned-mid");
+      const idleParentMidId = ThreadId.make("thread:delegated-task:legacy-mid-with-idle-child");
+      const idleGrandchildId = ThreadId.make("thread:provider:antigravity:idle-grandchild");
+      const unsettledTopLevelMcpId = ThreadId.make("mcp:unsettled-top-level");
+
+      for (const thread of [
+        {
+          ...makeThread(settledRootId, createdAt),
+          settledOverride: "settled" as const,
+          settledAt: createdAt,
+        },
+        {
+          ...makeThread(legacyDelegatedId, createdAt),
+          lineage: {
+            rootThreadId: settledRootId,
+            parentThreadId: settledRootId,
+            relationshipToParent: "subagent" as const,
+          },
+        },
+        {
+          ...makeThread(legacyProviderGrandchildId, createdAt),
+          lineage: {
+            rootThreadId: settledRootId,
+            parentThreadId: legacyDelegatedId,
+            relationshipToParent: "subagent" as const,
+          },
+        },
+        // Deleted root + unsettled legacy child -> child should expire.
+        {
+          ...makeThread(deletedRootId, createdAt),
+          deletedAt: createdAt,
+        },
+        {
+          ...makeThread(deletedRootChildId, createdAt),
+          lineage: {
+            rootThreadId: deletedRootId,
+            parentThreadId: deletedRootId,
+            relationshipToParent: "subagent" as const,
+          },
+        },
+        // Unsettled root -> settled mid -> unsettled leaf: leaf MUST stay protected.
+        makeThread(unsettledRootId, createdAt),
+        {
+          ...makeThread(settledMidUnderUnsettledRootId, createdAt),
+          settledOverride: "settled" as const,
+          settledAt: createdAt,
+          lineage: {
+            rootThreadId: unsettledRootId,
+            parentThreadId: unsettledRootId,
+            relationshipToParent: "subagent" as const,
+          },
+        },
+        {
+          ...makeThread(leafUnderSettledMidId, createdAt),
+          lineage: {
+            rootThreadId: unsettledRootId,
+            parentThreadId: settledMidUnderUnsettledRootId,
+            relationshipToParent: "subagent" as const,
+          },
+        },
+        // Unsettled root -> soft-deleted mid -> unsettled leaf: leaf MUST stay protected.
+        {
+          ...makeThread(deletedMidUnderUnsettledRootId, createdAt),
+          deletedAt: createdAt,
+          lineage: {
+            rootThreadId: unsettledRootId,
+            parentThreadId: unsettledRootId,
+            relationshipToParent: "subagent" as const,
+          },
+        },
+        {
+          ...makeThread(leafUnderDeletedMidId, createdAt),
+          lineage: {
+            rootThreadId: unsettledRootId,
+            parentThreadId: deletedMidUnderUnsettledRootId,
+            relationshipToParent: "subagent" as const,
+          },
+        },
+        // Settled root -> explicitly active (settledOverride='active') mid -> leaf: both stay protected.
+        {
+          ...makeThread(activeOverrideMidId, createdAt),
+          settledOverride: "active" as const,
+          lineage: {
+            rootThreadId: settledRootId,
+            parentThreadId: settledRootId,
+            relationshipToParent: "subagent" as const,
+          },
+        },
+        {
+          ...makeThread(leafUnderActiveOverrideMidId, createdAt),
+          lineage: {
+            rootThreadId: settledRootId,
+            parentThreadId: activeOverrideMidId,
+            relationshipToParent: "subagent" as const,
+          },
+        },
+        // Settled root -> pinned unsettled mid -> leaf: both stay protected.
+        {
+          ...makeThread(pinnedMidId, createdAt),
+          pinnedAt: createdAt,
+          lineage: {
+            rootThreadId: settledRootId,
+            parentThreadId: settledRootId,
+            relationshipToParent: "subagent" as const,
+          },
+        },
+        {
+          ...makeThread(leafUnderPinnedMidId, createdAt),
+          lineage: {
+            rootThreadId: settledRootId,
+            parentThreadId: pinnedMidId,
+            relationshipToParent: "subagent" as const,
+          },
+        },
+        // Settled root -> unsettled legacy mid -> provider_native idle grandchild: stays protected for purgeableThreads parity.
+        {
+          ...makeThread(idleParentMidId, createdAt),
+          lineage: {
+            rootThreadId: settledRootId,
+            parentThreadId: settledRootId,
+            relationshipToParent: "subagent" as const,
+          },
+        },
+        {
+          ...makeThread(idleGrandchildId, createdAt),
+          lineage: {
+            rootThreadId: settledRootId,
+            parentThreadId: idleParentMidId,
+            relationshipToParent: "subagent" as const,
+          },
+        },
+        // Top-level unsettled mcp: thread (not a subagent) must stay protected.
+        makeThread(unsettledTopLevelMcpId, createdAt),
+      ]) {
+        yield* writeThread(thread, createdAt);
+      }
+
+      const writeLegacySubagent = (input: {
+        readonly id: string;
+        readonly parentThreadId: ThreadId;
+        readonly childThreadId: ThreadId;
+        readonly origin: "app_owned" | "provider_native";
+        readonly status?: "completed" | "idle";
+      }) =>
+        sink.write({
+          events: [
+            {
+              id: EventId.make(`e:legacy-sub:${input.id}`),
+              type: "subagent.updated",
+              threadId: input.parentThreadId,
+              occurredAt: createdAt,
+              payload: {
+                id: NodeId.make(`node:legacy-sub:${input.id}`),
+                threadId: input.parentThreadId,
+                runId: null,
+                parentNodeId: NodeId.make(`node:legacy-root:${input.id}`),
+                origin: input.origin,
+                createdBy: "agent",
+                driver: providerDriver,
+                providerInstanceId,
+                providerThreadId: null,
+                childThreadId: input.childThreadId,
+                nativeTaskRef: null,
+                prompt: "Legacy task",
+                title: "Legacy subagent",
+                model: null,
+                status: input.status ?? "completed",
+                result: input.status === "idle" ? null : "Done",
+                startedAt: createdAt,
+                completedAt: input.status === "idle" ? null : createdAt,
+                updatedAt: createdAt,
+              },
+            },
+          ],
+        });
+
+      yield* writeLegacySubagent({
+        id: "delegated",
+        parentThreadId: settledRootId,
+        childThreadId: legacyDelegatedId,
+        origin: "app_owned",
+      });
+      yield* writeLegacySubagent({
+        id: "provider-grandchild",
+        parentThreadId: legacyDelegatedId,
+        childThreadId: legacyProviderGrandchildId,
+        origin: "provider_native",
+      });
+      yield* writeLegacySubagent({
+        id: "deleted-root-child",
+        parentThreadId: deletedRootId,
+        childThreadId: deletedRootChildId,
+        origin: "app_owned",
+      });
+      yield* writeLegacySubagent({
+        id: "settled-mid",
+        parentThreadId: unsettledRootId,
+        childThreadId: settledMidUnderUnsettledRootId,
+        origin: "app_owned",
+      });
+      yield* writeLegacySubagent({
+        id: "leaf-settled-mid",
+        parentThreadId: settledMidUnderUnsettledRootId,
+        childThreadId: leafUnderSettledMidId,
+        origin: "provider_native",
+      });
+      yield* writeLegacySubagent({
+        id: "deleted-mid",
+        parentThreadId: unsettledRootId,
+        childThreadId: deletedMidUnderUnsettledRootId,
+        origin: "app_owned",
+      });
+      yield* writeLegacySubagent({
+        id: "leaf-deleted-mid",
+        parentThreadId: deletedMidUnderUnsettledRootId,
+        childThreadId: leafUnderDeletedMidId,
+        origin: "provider_native",
+      });
+      yield* writeLegacySubagent({
+        id: "active-override-mid",
+        parentThreadId: settledRootId,
+        childThreadId: activeOverrideMidId,
+        origin: "app_owned",
+      });
+      yield* writeLegacySubagent({
+        id: "leaf-active-override",
+        parentThreadId: activeOverrideMidId,
+        childThreadId: leafUnderActiveOverrideMidId,
+        origin: "provider_native",
+      });
+      yield* writeLegacySubagent({
+        id: "pinned-mid",
+        parentThreadId: settledRootId,
+        childThreadId: pinnedMidId,
+        origin: "app_owned",
+      });
+      yield* writeLegacySubagent({
+        id: "leaf-pinned-mid",
+        parentThreadId: pinnedMidId,
+        childThreadId: leafUnderPinnedMidId,
+        origin: "provider_native",
+      });
+      yield* writeLegacySubagent({
+        id: "idle-parent-mid",
+        parentThreadId: settledRootId,
+        childThreadId: idleParentMidId,
+        origin: "app_owned",
+      });
+      yield* writeLegacySubagent({
+        id: "idle-grandchild",
+        parentThreadId: idleParentMidId,
+        childThreadId: idleGrandchildId,
+        origin: "provider_native",
+        status: "idle",
+      });
+
+      yield* TestClock.adjust("15 days");
+      const pass = yield* maintenance.pruneEventStore();
+      assert.isAbove(pass.purgedRowCount, 0);
+
+      for (const purgedId of [legacyProviderGrandchildId, legacyDelegatedId, deletedRootChildId]) {
+        assert.equal(yield* contentRowCount(purgedId), 0, `expected purged: ${purgedId}`);
+        const row = yield* sql<{ readonly deleted_at: string | null }>`
+          SELECT deleted_at FROM orchestration_v2_projection_threads WHERE thread_id = ${purgedId}
+        `;
+        assert.isNotNull(row[0]?.deleted_at ?? null);
+      }
+
+      for (const keptId of [
+        settledRootId,
+        unsettledRootId,
+        settledMidUnderUnsettledRootId,
+        leafUnderSettledMidId,
+        leafUnderDeletedMidId,
+        activeOverrideMidId,
+        leafUnderActiveOverrideMidId,
+        pinnedMidId,
+        leafUnderPinnedMidId,
+        idleParentMidId,
+        idleGrandchildId,
+        unsettledTopLevelMcpId,
+      ]) {
+        assert.isAbove(yield* contentRowCount(keptId), 0, `expected kept: ${keptId}`);
+      }
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
   "rechecks referenced_sources inside expireAgedAutomatedThreads so a concurrent run-fork blocks expiration",
   () =>
     Effect.gen(function* () {

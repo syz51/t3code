@@ -1262,9 +1262,13 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
                   AND (
                     task.origin <> 'provider_native'
                     OR json_extract(task.payload_json, '$.parked') = 1
+                    OR json_extract(parent.payload_json, '$.settledAt') IS NULL
                   )
                 )
-                OR json_extract(parent.payload_json, '$.settledAt') IS NULL
+                OR (
+                  json_extract(parent.payload_json, '$.settledAt') IS NULL
+                  AND parent.thread_id NOT IN (SELECT thread_id FROM settled_subagent_lineage)
+                )
               )
           )
           AND NOT EXISTS (
@@ -1272,6 +1276,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             WHERE parent.thread_id = json_extract(thread.payload_json, '$.lineage.parentThreadId')
               AND parent.deleted_at IS NULL
               AND json_extract(parent.payload_json, '$.settledAt') IS NULL
+              AND parent.thread_id NOT IN (SELECT thread_id FROM settled_subagent_lineage)
           )
         `;
       // Checked only for matched >=14d candidates so idle passes never scan messages or turn items.
@@ -1326,6 +1331,83 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             FROM orchestration_v2_projection_threads AS child
             WHERE child.deleted_at IS NULL
               AND json_extract(child.payload_json, '$.lineage.parentThreadId') IS NOT NULL
+          ),
+          -- Walk upward by primary key from aged unsettled legacy subagents to verify that every
+          -- intermediate subagent is inactive/unguarded and the owning non-subagent root is settled
+          -- or deleted.
+          legacy_subagent_walk(leaf_id, cur_id, depth, terminal_settled) AS (
+            SELECT
+              t.thread_id,
+              json_extract(t.payload_json, '$.lineage.parentThreadId'),
+              0,
+              0
+            FROM orchestration_v2_projection_threads AS t
+            WHERE t.deleted_at IS NULL
+              AND t.updated_at < ${cutoffIso}
+              AND json_extract(t.payload_json, '$.settledAt') IS NULL
+              AND COALESCE(json_extract(t.payload_json, '$.settledOverride'), '') <> 'active'
+              AND json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+              AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NOT NULL
+              AND json_extract(t.payload_json, '$.pinnedAt') IS NULL
+              AND json_extract(t.payload_json, '$.snoozedUntil') IS NULL
+              AND json_extract(t.payload_json, '$.guestShare') IS NULL
+            UNION ALL
+            SELECT
+              w.leaf_id,
+              CASE
+                WHEN COALESCE(json_extract(p.payload_json, '$.lineage.relationshipToParent'), '') <> 'subagent'
+                  OR json_extract(p.payload_json, '$.lineage.parentThreadId') IS NULL
+                  THEN NULL
+                ELSE json_extract(p.payload_json, '$.lineage.parentThreadId')
+              END,
+              w.depth + 1,
+              CASE
+                WHEN COALESCE(json_extract(p.payload_json, '$.lineage.relationshipToParent'), '') <> 'subagent'
+                  OR json_extract(p.payload_json, '$.lineage.parentThreadId') IS NULL
+                  THEN CASE
+                    WHEN p.deleted_at IS NOT NULL OR json_extract(p.payload_json, '$.settledAt') IS NOT NULL
+                      THEN 1
+                    ELSE 0
+                  END
+                ELSE 0
+              END
+            FROM legacy_subagent_walk AS w
+            JOIN orchestration_v2_projection_threads AS p ON p.thread_id = w.cur_id
+            WHERE w.cur_id IS NOT NULL
+              AND w.terminal_settled = 0
+              AND w.depth < 8
+              AND (
+                p.deleted_at IS NOT NULL
+                OR COALESCE(json_extract(p.payload_json, '$.lineage.relationshipToParent'), '') <> 'subagent'
+                OR (
+                  json_extract(p.payload_json, '$.pinnedAt') IS NULL
+                  AND json_extract(p.payload_json, '$.snoozedUntil') IS NULL
+                  AND json_extract(p.payload_json, '$.guestShare') IS NULL
+                  AND COALESCE(json_extract(p.payload_json, '$.settledOverride'), '') <> 'active'
+                  AND (
+                    json_extract(p.payload_json, '$.settledAt') IS NOT NULL
+                    OR p.updated_at < ${cutoffIso}
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_runs AS run
+                    WHERE run.thread_id = p.thread_id
+                      AND run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_provider_threads AS pt
+                    WHERE pt.thread_id = p.thread_id AND pt.status = 'active'
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_provider_sessions AS ps
+                    WHERE ps.thread_id = p.thread_id AND ps.status <> 'stopped'
+                  )
+                )
+              )
+          ),
+          settled_subagent_lineage(thread_id) AS (
+            SELECT DISTINCT leaf_id
+            FROM legacy_subagent_walk
+            WHERE terminal_settled = 1
           )
         `;
       // Re-scan after expiring leaves so settled automated parents whose only live children just
@@ -1338,7 +1420,10 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             FROM orchestration_v2_projection_threads AS thread
             WHERE thread.deleted_at IS NULL
               AND thread.updated_at < ${cutoffIso}
-              AND json_extract(thread.payload_json, '$.settledAt') IS NOT NULL
+              AND (
+                json_extract(thread.payload_json, '$.settledAt') IS NOT NULL
+                OR thread.thread_id IN (SELECT thread_id FROM settled_subagent_lineage)
+              )
               AND ${automatedThreadFilter}
               AND thread.thread_id NOT IN (
                 SELECT thread_id FROM referenced_sources WHERE thread_id IS NOT NULL
@@ -1373,7 +1458,10 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
                   WHERE thread.thread_id IN ${sql.in(batch)}
                     AND thread.deleted_at IS NULL
                     AND thread.updated_at < ${cutoffIso}
-                    AND json_extract(thread.payload_json, '$.settledAt') IS NOT NULL
+                    AND (
+                      json_extract(thread.payload_json, '$.settledAt') IS NOT NULL
+                      OR thread.thread_id IN (SELECT thread_id FROM settled_subagent_lineage)
+                    )
                     AND ${automatedThreadFilter}
                     AND thread.thread_id NOT IN (
                       SELECT thread_id FROM referenced_sources WHERE thread_id IS NOT NULL
