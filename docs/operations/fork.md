@@ -252,12 +252,17 @@ until space is reclaimed (`incremental_vacuum` or `VACUUM`).
     reasoning rows cannot be recovered.
 - **Aged automated threads (14 days).** Settled automated threads (`lineage.relationshipToParent =
   'subagent'` or `mcp:` / `subagent:` / `thread:subagent:` / `thread:delegated-task:` IDs,
-  excluding side chats) unchanged for 14 days are soft-deleted and purged by the existing
-  `purgeThreads` pass into tombstones. Pinned threads, snoozed threads, guest-shared threads, live
-  run-fork sources, pending `merge_back` sources, threads with active runs/outbox/requests/provider
-  threads/non-stopped provider sessions, threads bound to scheduled tasks, threads with live child
-  threads or active owned subagents, threads with disk attachments, and subagents of unsettled or
-  active live parent threads are never purged. Interactive user threads are never auto-deleted.
+  excluding side chats) unchanged for 14 days—as well as legacy unsettled `>=14d` terminal subagent
+  threads whose owning non-subagent root is settled or deleted and whose intermediate subagent
+  ancestors are all inactive and unguarded—are soft-deleted and purged by the existing
+  `purgeThreads` pass into tombstones. Non-parked (`parked != true`) `provider_native` subagents
+  resting in `idle` status do not block expiration or purging once both child and parent threads are
+  settled; parked swarm workers, `app_owned` `idle` tasks, pinned threads, snoozed threads,
+  guest-shared threads, live run-fork sources, pending `merge_back` sources, threads with active
+  runs/outbox/requests/provider threads/non-stopped provider sessions, threads bound to scheduled
+  tasks, threads with live child threads or active owned subagents, threads with disk attachments,
+  and subagents of unsettled roots or active/explicitly unsettled live parents are never purged.
+  Interactive user threads are never auto-deleted.
   Usage history tables (`provider_sessions`, `provider_threads`, `provider_turns`, `run_attempts`,
   `checkpoints`, `context_transfers`) and parent thread `orchestration_v2_projection_subagents`
   summaries stay intact.
