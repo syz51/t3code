@@ -1,4 +1,5 @@
 import {
+  resolveCompactionSuggestionTokens,
   resolveIdleCompaction,
   type ModelSelection,
   type OrchestrationV2ProviderTurn,
@@ -20,6 +21,8 @@ import type { ThreadStructure, ThreadStructureTurnItem } from "./models.ts";
 
 // Fallback TTL: Claude's 1h cache plus slack.
 const CLAUDE_RESUME_COMPACTION_FALLBACK_MS = 70 * 60_000;
+// Antigravity waits until ~512k to auto-compact and implicit cache misses climb after 1-5m idle.
+const ANTIGRAVITY_RESUME_COMPACTION_FALLBACK_MS = 3 * 60_000;
 
 // A typed `/compact`, with or without instructions, is already the compaction. Queueing a
 // bare one ahead of it would run an uninstructed compaction first and charge for two.
@@ -282,16 +285,21 @@ export function resumeCompactionAvailableAtMs(input: {
   readonly usedTokens: number | null | undefined;
   readonly updatedAt: string | null | undefined;
   readonly promptCacheTtlMs?: number | undefined;
+  readonly thresholdTokens?: number | undefined;
 }): number | null {
+  const threshold = input.thresholdTokens ?? COMPACTION_SUGGESTION_MIN_TOKENS;
   if (
-    input.provider !== "claudeAgent" ||
-    (input.usedTokens ?? 0) < COMPACTION_SUGGESTION_MIN_TOKENS
+    (input.provider !== "claudeAgent" && input.provider !== "antigravity") ||
+    (input.usedTokens ?? 0) < threshold
   ) {
     return null;
   }
 
   const updatedAt = Date.parse(input.updatedAt ?? "");
   if (!Number.isFinite(updatedAt)) return null;
+  if (input.provider === "antigravity") {
+    return updatedAt + ANTIGRAVITY_RESUME_COMPACTION_FALLBACK_MS;
+  }
   return updatedAt + (input.promptCacheTtlMs ?? CLAUDE_RESUME_COMPACTION_FALLBACK_MS);
 }
 
@@ -300,6 +308,7 @@ export function shouldOfferResumeCompaction(input: {
   readonly usedTokens: number | null | undefined;
   readonly updatedAt: string | null | undefined;
   readonly promptCacheTtlMs?: number | undefined;
+  readonly thresholdTokens?: number | undefined;
   readonly now: string;
 }): boolean {
   const availableAt = resumeCompactionAvailableAtMs(input);
@@ -390,6 +399,7 @@ export function compactBeforeSendTokens(input: {
       usedTokens: contextWindow.usedTokens,
       updatedAt: contextWindow.updatedAt,
       promptCacheTtlMs: liveUsage?.promptCacheTtlMs,
+      thresholdTokens: resolveCompactionSuggestionTokens(input.settings, provider.instanceId),
       now: input.now,
     })
     ? contextWindow.usedTokens

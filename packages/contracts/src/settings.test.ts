@@ -13,6 +13,8 @@ import {
   ClaudeSettings,
   DEFAULT_SERVER_SETTINGS,
   requiredScopesForProjectMutation,
+  DEFAULT_COMPACTION_SUGGESTION_TOKENS,
+  resolveCompactionSuggestionTokens,
   resolveIdleCompaction,
   resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
@@ -144,12 +146,13 @@ describe("custom model settings", () => {
 });
 
 describe("resolveIdleCompaction", () => {
-  it("lets a Claude instance override the global default", () => {
+  it("lets Claude and Antigravity instances override the global default", () => {
     const settings = decodeServerSettings({
       idleCompaction: "off",
       providerInstances: {
         claude_work: { driver: "claudeAgent", config: { idleCompaction: "onReturn" } },
         claude_personal: { driver: "claudeAgent" },
+        antigravity_main: { driver: "antigravity", config: { idleCompaction: "onReturn" } },
       },
     });
     expect(resolveIdleCompaction(settings, ProviderInstanceId.make("claude_work"))).toBe(
@@ -157,6 +160,34 @@ describe("resolveIdleCompaction", () => {
     );
     expect(resolveIdleCompaction(settings, ProviderInstanceId.make("claude_personal"))).toBe("off");
     expect(resolveIdleCompaction(settings, ProviderInstanceId.make("claudeAgent"))).toBe("off");
+    expect(resolveIdleCompaction(settings, ProviderInstanceId.make("antigravity_main"))).toBe(
+      "onReturn",
+    );
+  });
+
+  it("resolves per-instance compactSuggestionTokens with a 200k default", () => {
+    const settings = decodeServerSettings({
+      providerInstances: {
+        antigravity_custom: {
+          driver: "antigravity",
+          config: { compactSuggestionTokens: "180000" },
+        },
+        antigravity_default: { driver: "antigravity", config: {} },
+        antigravity_invalid: {
+          driver: "antigravity",
+          config: { compactSuggestionTokens: "1000" },
+        },
+      },
+    });
+    expect(
+      resolveCompactionSuggestionTokens(settings, ProviderInstanceId.make("antigravity_custom")),
+    ).toBe(180_000);
+    expect(
+      resolveCompactionSuggestionTokens(settings, ProviderInstanceId.make("antigravity_default")),
+    ).toBe(DEFAULT_COMPACTION_SUGGESTION_TOKENS);
+    expect(
+      resolveCompactionSuggestionTokens(settings, ProviderInstanceId.make("antigravity_invalid")),
+    ).toBe(DEFAULT_COMPACTION_SUGGESTION_TOKENS);
   });
 
   it("keeps the legacy switch a boolean, as shipped clients decode it", () => {
