@@ -344,14 +344,20 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
             ) : null,
           usage: visible.usage ? (
             <ThreadDetailsUsage
-              {...props.usage}
+              providerInstanceId={props.usage.providerInstanceId}
+              model={props.usage.model}
+              sources={props.usage.sources}
               environmentId={props.environmentId}
               cwd={props.gitCwd}
             />
           ) : null,
           context:
             visible.context && props.usage.contextWindow ? (
-              <ThreadDetailsContext usage={props.usage.contextWindow} />
+              <ThreadDetailsContext
+                usage={props.usage.contextWindow}
+                softCompactThreshold={props.usage.softCompactThreshold}
+                onCompactContext={props.usage.onCompactContext}
+              />
             ) : null,
           machineLoad: visible.machineLoad ? (
             <ThreadDetailsMachineLoad environmentId={props.environmentId} />

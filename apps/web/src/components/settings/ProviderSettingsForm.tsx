@@ -111,6 +111,7 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
   ["CLAUDE_CONFIG_DIR path", msg("CLAUDE_CONFIG_DIR path")],
   ["Auto-compact after", msg("Auto-compact after")],
   ["Compact idle threads", msg("Compact idle threads")],
+  ["Compact threshold", msg("Compact threshold")],
   ["Sign-in method", msg("Sign-in method")],
   ["API key", msg("API key")],
   ["GCP project", msg("GCP project")],
@@ -183,6 +184,18 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
   [
     "Custom ACP executable. Leave empty to select automatically.",
     msg("Custom ACP executable. Leave empty to select automatically."),
+  ],
+  [
+    "Suggest /compact once context reaches 50,000 to 1,000,000 tokens. Leave empty for 200,000.",
+    msg(
+      "Suggest /compact once context reaches 50,000 to 1,000,000 tokens. Leave empty for 200,000.",
+    ),
+  ],
+  [
+    "When to compact an idle thread past the compact threshold: after you return or never. Overrides the default in Providers > Advanced.",
+    msg(
+      "When to compact an idle thread past the compact threshold: after you return or never. Overrides the default in Providers > Advanced.",
+    ),
   ],
   [
     "Agent identifier from the official ACP Registry, for example 'devin'.",

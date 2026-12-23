@@ -72,6 +72,8 @@ export interface ThreadDetailsUsageInput {
   readonly model: string | null;
   readonly sources: UsageLimitSourceSnapshots;
   readonly contextWindow: ContextWindowSnapshot | null;
+  readonly softCompactThreshold?: number | null | undefined;
+  readonly onCompactContext?: (() => void) | undefined;
 }
 
 export type UsageTone = "error" | "warning" | null;
@@ -92,7 +94,7 @@ export function ThreadDetailsUsage({
   model,
   sources,
   cwd,
-}: Omit<ThreadDetailsUsageInput, "contextWindow"> & {
+}: Omit<ThreadDetailsUsageInput, "contextWindow" | "softCompactThreshold" | "onCompactContext"> & {
   readonly environmentId: EnvironmentId;
   readonly cwd: string | null;
 }) {
@@ -346,22 +348,36 @@ function UsageAccessRow({
 }
 
 /** The thread's context window. The bar fills as context is used; the tick marks auto-compaction. */
-export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowSnapshot }) {
+export function ThreadDetailsContext({
+  usage,
+  softCompactThreshold = null,
+  onCompactContext,
+}: {
+  readonly usage: ContextWindowSnapshot;
+  readonly softCompactThreshold?: number | null | undefined;
+  readonly onCompactContext?: (() => void) | undefined;
+}) {
   const maxTokens = usage.maxTokens != null && usage.maxTokens > 0 ? usage.maxTokens : null;
   const used =
     maxTokens !== null && usage.usedPercentage !== null
       ? Math.round(Math.max(0, Math.min(100, usage.usedPercentage)))
       : null;
   const threshold = usage.autoCompactThreshold ?? null;
+  const softThreshold =
+    softCompactThreshold != null && softCompactThreshold > 0 ? softCompactThreshold : null;
+  const overSoftThreshold = softThreshold !== null && usage.usedTokens >= softThreshold;
   const { inputTokens = null, cachedInputTokens = null, outputTokens = null } = usage;
+  const tickThreshold = threshold ?? softThreshold;
   const tick =
-    maxTokens !== null && threshold !== null && threshold > 0 && threshold < maxTokens
-      ? (threshold / maxTokens) * 100
+    maxTokens !== null && tickThreshold !== null && tickThreshold > 0 && tickThreshold < maxTokens
+      ? (tickThreshold / maxTokens) * 100
       : null;
   const gt = useGT();
   const m = useMessages();
   const locale = useFormattingLocale();
   const usedTokens = formatContextWindowTokens(usage.usedTokens, locale);
+  const softThresholdTokens =
+    softThreshold !== null ? formatContextWindowTokens(softThreshold, locale) : null;
   return (
     <ThreadDetailsSection
       headingId="thread-details-context-heading"
@@ -373,7 +389,13 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
         <UsageRow
           label={gt({ context: "context window row label" })`Context`}
           fill={used}
-          tone={used === null ? null : used >= 90 ? "error" : used >= 80 ? "warning" : null}
+          tone={
+            used !== null && used >= 90
+              ? "error"
+              : (used !== null && used >= 80) || overSoftThreshold
+                ? "warning"
+                : null
+          }
           tick={tick}
           muted
           value={
@@ -406,6 +428,11 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
                   {gt`Output: ${{ tokens: outputTokens.toLocaleString(locale) }}`}
                 </span>
               ) : null}
+              {softThreshold !== null ? (
+                <span className="text-muted-foreground">
+                  {gt`Compact suggested at ${{ tokens: softThreshold.toLocaleString(locale) }} tokens.`}
+                </span>
+              ) : null}
               {threshold !== null && threshold > 0 ? (
                 <span className="text-muted-foreground">
                   {formatContextWindowCompactionMessage(threshold, m, locale)}
@@ -414,6 +441,19 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
             </>
           }
         />
+        {overSoftThreshold && softThresholdTokens !== null && onCompactContext !== undefined ? (
+          <div
+            data-context-compact-nudge="true"
+            className="col-span-3 flex items-center justify-between gap-2 px-1 pt-1 text-warning-foreground"
+          >
+            <span className="truncate text-muted-foreground">
+              {gt`Over ${{ threshold: softThresholdTokens }} context`}
+            </span>
+            <Button size="micro" variant="outline" onClick={onCompactContext}>
+              {gt({ context: "verb, compact thread context" })`Compact`}
+            </Button>
+          </div>
+        ) : null}
       </div>
     </ThreadDetailsSection>
   );

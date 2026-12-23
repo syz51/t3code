@@ -836,6 +836,8 @@ export const CodexSettings = makeProviderSettingsSchema(
 export type CodexSettings = typeof CodexSettings.Type;
 
 const CLAUDE_AUTO_COMPACT_WINDOW_PATTERN = /^(?:|[1-9]\d{5}|1000000)$/;
+const ANTIGRAVITY_COMPACT_SUGGESTION_TOKENS_PATTERN = /^(?:|[5-9]\d{4}|[1-9]\d{5}|1000000)$/;
+export const DEFAULT_COMPACTION_SUGGESTION_TOKENS = 200_000;
 
 export const IDLE_COMPACTION_MODES = [
   { value: "onReturn", label: "When you return" },
@@ -855,6 +857,15 @@ const INSTANCE_IDLE_COMPACTION_MODES = [
 ] as const;
 const InstanceIdleCompaction = Schema.Literals(
   INSTANCE_IDLE_COMPACTION_MODES.map((mode) => mode.value),
+);
+// Antigravity has no server-side beforeCacheExpires background compaction.
+const ANTIGRAVITY_IDLE_COMPACTION_MODES = [
+  { value: "default", label: "Use default" },
+  { value: "onReturn", label: "When you return" },
+  { value: "off", label: "Never" },
+] as const;
+const AntigravityInstanceIdleCompaction = Schema.Literals(
+  ANTIGRAVITY_IDLE_COMPACTION_MODES.map((mode) => mode.value),
 );
 
 export const ClaudeSettings = makeProviderSettingsSchema(
@@ -1009,12 +1020,49 @@ export const AntigravitySettings = makeProviderSettingsSchema(
         providerSettingsForm: { placeholder: "Automatic", clearWhenEmpty: "persist" },
       }),
     ),
+    compactSuggestionTokens: TrimmedString.check(
+      Schema.isPattern(ANTIGRAVITY_COMPACT_SUGGESTION_TOKENS_PATTERN),
+    ).pipe(
+      Schema.withDecodingDefault(Effect.succeed("")),
+      Schema.annotateKey({
+        title: "Compact threshold",
+        description:
+          "Suggest /compact once context reaches 50,000 to 1,000,000 tokens. Leave empty for 200,000.",
+        providerSettingsForm: {
+          placeholder: "200000",
+          clearWhenEmpty: "omit",
+        },
+      }),
+    ),
+    idleCompaction: AntigravityInstanceIdleCompaction.pipe(
+      Schema.withDecodingDefault(Effect.succeed("default" as const)),
+      Schema.annotateKey({
+        title: "Compact idle threads",
+        description:
+          "When to compact an idle thread past the compact threshold: after you return or never. Overrides the default in Providers > Advanced.",
+        providerSettingsForm: {
+          control: "select",
+          options: ANTIGRAVITY_IDLE_COMPACTION_MODES,
+          clearWhenEmpty: "omit",
+        },
+      }),
+    ),
     customModels: Schema.Array(CustomModelSetting).pipe(
       Schema.withDecodingDefault(Effect.succeed([])),
       Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
     ),
   },
-  { order: ["authMethod", "apiKey", "gcpProject", "gcpLocation", "binaryPath"] },
+  {
+    order: [
+      "authMethod",
+      "apiKey",
+      "gcpProject",
+      "gcpLocation",
+      "binaryPath",
+      "compactSuggestionTokens",
+      "idleCompaction",
+    ],
+  },
 );
 export type AntigravitySettings = typeof AntigravitySettings.Type;
 
@@ -2153,7 +2201,20 @@ export const resolveTextGenerationSelectionEnabled = (
   textGeneratorForSelection(settings, instanceId)?.enabled ??
   resolveProjectProviderInstanceEnabled(settings, projectId, instanceId);
 
-const decodeClaudeSettings = Schema.decodeUnknownOption(ClaudeSettings);
+const decodeInstanceIdleCompaction = Schema.decodeUnknownOption(
+  Schema.Struct({
+    idleCompaction: InstanceIdleCompaction.pipe(
+      Schema.withDecodingDefault(Effect.succeed("default" as const)),
+    ),
+  }),
+);
+const decodeAntigravityCompactSuggestionTokens = Schema.decodeUnknownOption(
+  Schema.Struct({
+    compactSuggestionTokens: TrimmedString.check(
+      Schema.isPattern(ANTIGRAVITY_COMPACT_SUGGESTION_TOKENS_PATTERN),
+    ).pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  }),
+);
 
 type IdleCompactionSettings = Pick<ServerSettings, "compactIdleThreads" | "idleCompaction">;
 
@@ -2195,11 +2256,28 @@ export const resolveIdleCompaction = (
   const instance = Object.hasOwn(settings.providerInstances, instanceId)
     ? settings.providerInstances[instanceId]
     : undefined;
-  const override = decodeClaudeSettings(instance?.config ?? {}).pipe(
+  const override = decodeInstanceIdleCompaction(instance?.config ?? {}).pipe(
     Option.map((config) => config.idleCompaction),
     Option.getOrElse(() => "default" as const),
   );
   return override === "default" ? globalIdleCompaction(settings) : override;
+};
+
+/** Soft context-size threshold (in tokens) above which T3 suggests `/compact` for an instance. */
+export const resolveCompactionSuggestionTokens = (
+  settings: Pick<ServerSettings, "providerInstances">,
+  instanceId: ProviderInstanceId,
+): number => {
+  const instance = Object.hasOwn(settings.providerInstances, instanceId)
+    ? settings.providerInstances[instanceId]
+    : undefined;
+  const raw = decodeAntigravityCompactSuggestionTokens(instance?.config ?? {}).pipe(
+    Option.map((config) => config.compactSuggestionTokens),
+    Option.getOrElse(() => ""),
+  );
+  if (raw === "") return DEFAULT_COMPACTION_SUGGESTION_TOKENS;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_COMPACTION_SUGGESTION_TOKENS;
 };
 
 export const ServerSettingsOperation = Schema.Literals([

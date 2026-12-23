@@ -18,6 +18,8 @@ import {
   ComposerPrimaryActions,
   type ComposerStopHandle,
 } from "./ComposerPrimaryActions";
+import { ThreadDetailsContext } from "./ThreadDetailsUsage";
+import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
 
 function setup() {
   return {
@@ -230,4 +232,93 @@ it("previews the action the held modifier selects after paste resets shortcut st
 
   await act(() => window.dispatchEvent(new KeyboardEvent("keyup", { key })));
   expect(send()).toHaveAccessibleName("Steer message");
+});
+
+it("shows the composer compact chip above threshold and clears it after compaction", async () => {
+  const props = setup();
+  const onToggleKeepFullHistory = vi.fn();
+  await using screen = await render(
+    <ComposerPrimaryActions
+      {...props}
+      isRunning={false}
+      canInterrupt={false}
+      hasSendableContent
+      compactBeforeSendTokens={215_000}
+      keepFullHistory={false}
+      onToggleKeepFullHistory={onToggleKeepFullHistory}
+    />,
+  );
+  const compactToggle = screen
+    .getByRole("button", { name: "Compact 215k tokens of history before sending" })
+    .element() as HTMLButtonElement;
+  expect(compactToggle).toHaveAttribute("aria-pressed", "true");
+  await act(() => compactToggle.click());
+  expect(onToggleKeepFullHistory).toHaveBeenCalledTimes(1);
+
+  await screen.rerender(
+    <ComposerPrimaryActions
+      {...props}
+      isRunning={false}
+      canInterrupt={false}
+      hasSendableContent
+      compactBeforeSendTokens={null}
+      keepFullHistory={false}
+      onToggleKeepFullHistory={onToggleKeepFullHistory}
+    />,
+  );
+  expect(
+    screen.getByRole("button", { name: /Compact .* tokens of history before sending/ }).query(),
+  ).toBeNull();
+});
+
+it("shows the soft-threshold Compact nudge in ThreadDetailsContext and clears post-compaction", async () => {
+  const onCompactContext = vi.fn();
+  const makeUsage = (usedTokens: number): ContextWindowSnapshot => ({
+    usedTokens,
+    totalProcessedTokens: null,
+    maxTokens: 1_000_000,
+    remainingTokens: 1_000_000 - usedTokens,
+    usedPercentage: (usedTokens / 1_000_000) * 100,
+    remainingPercentage: 100 - (usedTokens / 1_000_000) * 100,
+    inputTokens: usedTokens,
+    cachedInputTokens: 0,
+    outputTokens: 500,
+    reasoningOutputTokens: null,
+    lastUsedTokens: null,
+    lastInputTokens: null,
+    lastCachedInputTokens: null,
+    lastOutputTokens: null,
+    lastReasoningOutputTokens: null,
+    toolUses: null,
+    durationMs: null,
+    compactsAutomatically: true,
+    autoCompactThreshold: 512_000,
+    cost: null,
+    updatedAt: "2026-12-24T00:00:00.000Z",
+  });
+
+  await using screen = await render(
+    <ThreadDetailsContext
+      usage={makeUsage(220_000)}
+      softCompactThreshold={200_000}
+      onCompactContext={onCompactContext}
+    />,
+  );
+  const compactButton = screen
+    .getByRole("button", { name: "Compact", exact: true })
+    .element() as HTMLButtonElement;
+  expect(compactButton).toBeVisible();
+  expect(document.querySelector('[data-context-compact-nudge="true"]')).not.toBeNull();
+  await act(() => compactButton.click());
+  expect(onCompactContext).toHaveBeenCalledTimes(1);
+
+  await screen.rerender(
+    <ThreadDetailsContext
+      usage={makeUsage(32_000)}
+      softCompactThreshold={200_000}
+      onCompactContext={onCompactContext}
+    />,
+  );
+  expect(screen.getByRole("button", { name: "Compact", exact: true }).query()).toBeNull();
+  expect(document.querySelector('[data-context-compact-nudge="true"]')).toBeNull();
 });
