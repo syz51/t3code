@@ -8,6 +8,7 @@ import {
 } from "@t3tools/contracts";
 import type { SelfInvocation } from "@t3tools/shared/nodeRuntime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -159,7 +160,14 @@ export interface AntigravityAdapterOptions {
   readonly continuationRequests?: Parameters<typeof makeAcpAdapter>[0]["continuationRequests"];
   /** The agent's GEMINI_HOME. Its session logs show turns that ended on an upstream error. */
   readonly profileDirectory?: string;
+  /** Shared startup gate across the provider instance's profileDirectory. */
+  readonly profileStartupGate?: Semaphore.Semaphore;
 }
+
+const ProfileStartupGateHeld = Context.Reference<boolean>(
+  "t3/orchestration-v2/AntigravityProfileStartupGateHeld",
+  { defaultValue: () => false },
+);
 
 /**
  * Native subagent tools report no child session ids, so children stay read-only.
@@ -202,6 +210,24 @@ export function makeAntigravityAcpAdapterFlavor(
   options: AntigravityAdapterOptions & AntigravityFlavorServices,
 ): AcpAdapterFlavor {
   const { profileDirectory } = options;
+  // agy writes shared profile MCP schemas via fixed `<tool>.json.tmp` paths; concurrent starts
+  // race on os.Rename and fall back to eager tool loading, breaking prefix cache on resume.
+  const profileStartupGate =
+    profileDirectory === undefined
+      ? undefined
+      : (options.profileStartupGate ?? Semaphore.makeUnsafe(1));
+  const withProfileStartupGate = <A, E, R>(
+    effect: Effect.Effect<A, E, R>,
+  ): Effect.Effect<A, E, R> =>
+    profileStartupGate === undefined
+      ? effect
+      : Effect.flatMap(ProfileStartupGateHeld, (held) =>
+          held
+            ? effect
+            : profileStartupGate.withPermit(
+                Effect.provideService(effect, ProfileStartupGateHeld, true),
+              ),
+        );
   const prunedSessionLoadError = Effect.fnUntraced(function* (sessionId: string | undefined) {
     if (
       profileDirectory === undefined ||
@@ -256,6 +282,32 @@ export function makeAntigravityAcpAdapterFlavor(
             );
       let profileMcpChecked = false;
       let stopProfileMcpWait: Deferred.Deferred<void> | undefined;
+      const awaitProfileMcpServers = Effect.gen(function* () {
+        if (
+          profileMcpChecked ||
+          profileDirectory === undefined ||
+          profileMcpLogFile === undefined
+        ) {
+          return true;
+        }
+        const stopped = yield* Deferred.make<void>();
+        stopProfileMcpWait = stopped;
+        const outcome = yield* waitForAntigravityProfileMcpServers(
+          profileDirectory,
+          profileMcpLogFile,
+        ).pipe(
+          Effect.provideService(FileSystem.FileSystem, options.fileSystem),
+          Effect.provideService(Path.Path, options.path),
+          Effect.map((settled) => ({ cancelled: false as const, settled })),
+          Effect.raceFirst(
+            Deferred.await(stopped).pipe(Effect.as({ cancelled: true as const, settled: false })),
+          ),
+          Effect.ensuring(Effect.sync(() => (stopProfileMcpWait = undefined))),
+        );
+        if (outcome.cancelled) return false;
+        if (outcome.settled) profileMcpChecked = true;
+        return true;
+      });
       const runtime = yield* options
         .withProcess(
           Scope.close(scope, Exit.void),
@@ -337,24 +389,12 @@ export function makeAntigravityAcpAdapterFlavor(
                 return undefined;
               }
               if (!profileMcpChecked) {
-                const stopped = yield* Deferred.make<void>();
-                stopProfileMcpWait = stopped;
-                const ready = yield* waitForAntigravityProfileMcpServers(
-                  profileDirectory,
-                  profileMcpLogFile,
-                ).pipe(
-                  Effect.provideService(FileSystem.FileSystem, options.fileSystem),
-                  Effect.provideService(Path.Path, options.path),
-                  Effect.as(true),
-                  Effect.raceFirst(Deferred.await(stopped).pipe(Effect.as(false))),
-                  Effect.ensuring(Effect.sync(() => (stopProfileMcpWait = undefined))),
-                );
+                const ready = yield* awaitProfileMcpServers;
                 if (!ready) {
                   // Stop came before the prompt reached agy, so its cancel had nothing to target.
                   yield* Deferred.succeed(dispatched, undefined);
                   return undefined;
                 }
-                profileMcpChecked = true;
               }
               reads.reset();
               const first = startupDone ? undefined : yield* Deferred.make<void>();
@@ -408,7 +448,11 @@ export function makeAntigravityAcpAdapterFlavor(
             Effect.flatMap((missing) =>
               missing !== undefined
                 ? Effect.fail(missing)
-                : runtime.loadSession(sessionId, loadOptions),
+                : withProfileStartupGate(
+                    runtime
+                      .loadSession(sessionId, loadOptions)
+                      .pipe(Effect.tap(() => awaitProfileMcpServers)),
+                  ),
             ),
           ),
         resumeSession: (sessionId, resumeOptions) =>
@@ -416,8 +460,18 @@ export function makeAntigravityAcpAdapterFlavor(
             Effect.flatMap((missing) =>
               missing !== undefined
                 ? Effect.fail(missing)
-                : runtime.resumeSession(sessionId, resumeOptions),
+                : withProfileStartupGate(
+                    runtime
+                      .resumeSession(sessionId, resumeOptions)
+                      .pipe(Effect.tap(() => awaitProfileMcpServers)),
+                  ),
             ),
+          ),
+        forkSession: (sessionId, forkOptions, meta) =>
+          withProfileStartupGate(
+            runtime
+              .forkSession(sessionId, forkOptions, meta)
+              .pipe(Effect.tap(() => awaitProfileMcpServers)),
           ),
         start: Effect.fn("AntigravityAdapter.start")(
           function* () {
@@ -441,7 +495,9 @@ export function makeAntigravityAcpAdapterFlavor(
                 errorMessage: "The Antigravity session belongs to another workspace.",
               });
             }
-            return yield* runtime.start();
+            return yield* withProfileStartupGate(
+              runtime.start().pipe(Effect.tap(() => awaitProfileMcpServers)),
+            );
           },
           Effect.tap(
             (started) =>
@@ -473,6 +529,7 @@ export function makeAntigravityAcpAdapterFlavor(
     // Antigravity freezes its toolbox per turn, so optional T3 tools run through `tool_call`.
     deferMcpTools: "proxy",
     sessionCarriesPullRequestLinking: antigravityAppendsSystemPrompt,
+    ...(profileStartupGate === undefined ? {} : { withRuntimeStartup: withProfileStartupGate }),
     makeRuntime,
     buildAttachmentPrompt: ({ text, attachments, resolveAttachmentPath, promptCapabilities }) =>
       buildAntigravityPrompt({
