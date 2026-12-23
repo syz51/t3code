@@ -749,22 +749,46 @@ export const antigravityProfileMcpPollSchedule = Schedule.spaced(
   ),
 );
 
+const parseAntigravityLanguageServerPort = (log: string): number | undefined => {
+  const port = Number(
+    /^I.* server\.go:\d+\] Language server listening on random port at (\d+) for HTTP\r?$/m.exec(
+      log,
+    )?.[1],
+  );
+  return Number.isInteger(port) && port >= 1 && port <= 65_535 ? port : undefined;
+};
+
 // agy registers profile MCP tools asynchronously. The language server in this process knows
 // which servers have settled; the shared schema cache belongs to the whole profile.
+// Returns true once settled (or when no profile MCP servers are configured), false if the log port is not yet available.
 export const waitForAntigravityProfileMcpServers = Effect.fn("waitForAntigravityProfileMcpServers")(
   function* (profileDirectory: string, logFile: string) {
     const fs = yield* FileSystem.FileSystem;
     const names = yield* readAntigravityProfileMcpNames(profileDirectory);
-    if (names.length === 0) return;
+    if (names.length === 0) return true;
 
-    const log = yield* fs.readFileString(logFile).pipe(Effect.option);
-    if (Option.isNone(log)) return;
-    const port = Number(
-      /^I.* server\.go:\d+\] Language server listening on random port at (\d+) for HTTP\r?$/m.exec(
-        log.value,
-      )?.[1],
+    const readPort = fs.readFileString(logFile).pipe(
+      Effect.map((log) => ({
+        exists: true as const,
+        port: parseAntigravityLanguageServerPort(log),
+      })),
+      Effect.orElseSucceed(() => ({ exists: false as const, port: undefined })),
     );
-    if (!Number.isInteger(port) || port < 1 || port > 65_535) return;
+    const initial = yield* readPort;
+    if (!initial.exists) return false;
+    const port =
+      initial.port ??
+      Option.getOrUndefined(
+        yield* readPort.pipe(
+          Effect.map((state) => state.port),
+          Effect.repeat({
+            schedule: antigravityProfileMcpPollSchedule,
+            while: (found) => found === undefined,
+          }),
+          Effect.timeoutOption("2 seconds"),
+        ),
+      );
+    if (port === undefined) return false;
 
     const settled = HttpClient.post(
       `http://127.0.0.1:${port}/exa.language_server_pb.LanguageServerService/GetMcpServerStates`,
@@ -792,5 +816,6 @@ export const waitForAntigravityProfileMcpServers = Effect.fn("waitForAntigravity
       Effect.provideService(HttpClient.TracerPropagationEnabled, false),
       Effect.provide(FetchHttpClient.layer),
     );
+    return true;
   },
 );

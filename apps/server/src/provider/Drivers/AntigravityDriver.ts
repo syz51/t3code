@@ -40,6 +40,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -451,6 +452,9 @@ export const AntigravityDriver: ProviderDriver<
       ),
     );
     const profileDirectory = directories.profile;
+    // Shared across thread startups and non-interactive model refreshes so concurrent agy
+    // processes do not race on fixed `<tool>.json.tmp` MCP schema renames in this profile.
+    const profileStartupGate = Semaphore.makeUnsafe(1);
     // Only a session reports whether agy offers Auto, so keep the last answer across restarts.
     const runtimeModesPath = path.join(profileDirectory, "t3-runtime-modes.json");
     const rememberedRuntimeModes = yield* fileSystem.readFileString(runtimeModesPath).pipe(
@@ -1278,6 +1282,7 @@ export const AntigravityDriver: ProviderDriver<
           models: Effect.map(provider.snapshot.getSnapshot, (snapshot) => snapshot.models),
           supportsNativeGoals,
           profileDirectory,
+          profileStartupGate,
           onSessionStarted: (started, cwd, session) =>
             provider
               .onSessionStarted(started, cwd, session)
@@ -1336,8 +1341,13 @@ export const AntigravityDriver: ProviderDriver<
           .withProcess(
             Scope.close(processScope, Exit.void),
             Effect.gen(function* () {
-              const runtime = yield* makeDisposableRuntime({});
-              const started = yield* runtime.start();
+              const { runtime, started } = yield* profileStartupGate.withPermit(
+                Effect.gen(function* () {
+                  const runtime = yield* makeDisposableRuntime({});
+                  const started = yield* runtime.start();
+                  return { runtime, started };
+                }),
+              );
               yield* publishCatalog(started, runtime);
             }),
           )

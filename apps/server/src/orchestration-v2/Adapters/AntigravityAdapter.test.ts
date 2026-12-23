@@ -950,6 +950,189 @@ describe("AntigravityAdapter profile MCP wait", () => {
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
+  it.live("serializes concurrent startups on a shared profile until profile MCP settles", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const random = yield* SecureRandom.SecureRandom;
+      const profileDirectory = yield* fileSystem.makeTempDirectoryScoped();
+      yield* fileSystem.makeDirectory(path.join(profileDirectory, "config"));
+      yield* fileSystem.writeFileString(
+        path.join(profileDirectory, "config", "mcp_config.json"),
+        '{"mcpServers":{"slow":{"command":"x"}}}',
+      );
+      let onPoll: (() => void) | undefined;
+      const nextPoll = () =>
+        new Promise<void>((resolve) => {
+          onPoll = () => {
+            onPoll = undefined;
+            resolve();
+          };
+        });
+      const firstPolled = nextPoll();
+      let serverReady = false;
+      let pollCount = 0;
+      const server = yield* Effect.acquireRelease(
+        Effect.promise(
+          () =>
+            new Promise<NodeHttp.Server>((resolve) => {
+              const srv = NodeHttp.createServer((_request, response) => {
+                pollCount += 1;
+                response.setHeader("Content-Type", "application/json");
+                response.end(
+                  encodeJson({
+                    states: [
+                      {
+                        spec: { serverName: "slow" },
+                        status: serverReady
+                          ? "MCP_SERVER_STATUS_READY"
+                          : "MCP_SERVER_STATUS_PENDING",
+                      },
+                    ],
+                  }),
+                );
+                onPoll?.();
+              });
+              srv.listen(0, "127.0.0.1", () => resolve(srv));
+            }),
+        ),
+        (srv) =>
+          Effect.sync(() => {
+            srv.close();
+            srv.closeAllConnections();
+          }),
+      );
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Expected an HTTP listener");
+
+      const events: Array<string> = [];
+      let index = 0;
+      const flavor = makeAntigravityAcpAdapterFlavor({
+        instanceId: ProviderInstanceId.make("antigravity-startup-gate-test"),
+        random,
+        fileSystem,
+        path,
+        host: undefined as never,
+        selfInvocation: undefined as never,
+        makeRuntime: ({ profileMcpLogFile }) =>
+          Effect.gen(function* () {
+            const label = `r${++index}`;
+            events.push(`make:${label}`);
+            yield* fileSystem.makeDirectory(path.dirname(profileMcpLogFile!), {
+              recursive: true,
+            });
+            const writePortLog = fileSystem
+              .writeFileString(
+                profileMcpLogFile!,
+                `I1207 12:00:00.000000      50 server.go:1427] Language server listening on random port at ${address.port} for HTTP\n`,
+              )
+              .pipe(Effect.orDie);
+            const result = {
+              sessionId: label,
+            } as unknown as AcpSessionRuntime.AcpSessionRuntimeStartResult;
+            return {
+              start: () =>
+                Effect.gen(function* () {
+                  events.push(`start:${label}`);
+                  if (label === "r2") {
+                    return yield* new EffectAcpErrors.AcpTransportError({
+                      detail: "boom",
+                      cause: new Error("boom"),
+                    });
+                  }
+                  yield* writePortLog;
+                  return result;
+                }),
+              resumeSession: () =>
+                Effect.gen(function* () {
+                  events.push(`resume:${label}`);
+                  yield* writePortLog;
+                  return result;
+                }),
+              loadSession: () =>
+                Effect.gen(function* () {
+                  events.push(`load:${label}`);
+                  yield* writePortLog;
+                  return result;
+                }),
+              forkSession: () =>
+                Effect.gen(function* () {
+                  events.push(`fork:${label}`);
+                  yield* writePortLog;
+                  return result;
+                }),
+              prompt: () =>
+                Effect.sync(() => events.push(`prompt:${label}`)).pipe(Effect.as(END_TURN)),
+              cancel: Effect.void,
+            } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+          }).pipe(Effect.orDie),
+        withProcess: (_stop, task) => task,
+        defaultModel: Effect.undefined,
+        profileDirectory,
+      });
+      assert.isDefined(flavor.withRuntimeStartup);
+      const openStartup = () =>
+        flavor.withRuntimeStartup!(
+          Effect.gen(function* () {
+            const rt = yield* flavor.makeRuntime({
+              cwd: profileDirectory,
+              mcpServers: [],
+            } as unknown as Parameters<typeof flavor.makeRuntime>[0]);
+            yield* rt.start();
+            return rt;
+          }),
+        );
+
+      const f1 = yield* Effect.forkChild(openStartup(), { startImmediately: true });
+      yield* Effect.promise(() => firstPolled);
+      const f2 = yield* Effect.forkChild(Effect.exit(openStartup()), { startImmediately: true });
+      const f3 = yield* Effect.forkChild(openStartup(), { startImmediately: true });
+      yield* Effect.yieldNow;
+      // r2 must not even spawn (makeRuntime) until r1 finishes start() + profile MCP settlement.
+      assert.deepEqual(events, ["make:r1", "start:r1"]);
+
+      serverReady = true;
+      const r1 = yield* Fiber.join(f1);
+      const r2Exit = yield* Fiber.join(f2);
+      yield* Fiber.join(f3);
+      assert.isTrue(Exit.isFailure(r2Exit));
+      assert.deepEqual(events, [
+        "make:r1",
+        "start:r1",
+        "make:r2",
+        "start:r2",
+        "make:r3",
+        "start:r3",
+      ]);
+
+      const pollsAfterStart = pollCount;
+      yield* r1.prompt({ prompt: [] });
+      assert.equal(pollCount, pollsAfterStart);
+
+      // Restarted runtimes calling resumeSession/forkSession directly also serialize and settle MCP.
+      serverReady = false;
+      const resumedPolled = nextPoll();
+      const r4 = yield* flavor.makeRuntime({
+        cwd: profileDirectory,
+        mcpServers: [],
+      } as unknown as Parameters<typeof flavor.makeRuntime>[0]);
+      const r5 = yield* flavor.makeRuntime({
+        cwd: profileDirectory,
+        mcpServers: [],
+      } as unknown as Parameters<typeof flavor.makeRuntime>[0]);
+      const f4 = yield* Effect.forkChild(r4.resumeSession("sess-4"), { startImmediately: true });
+      yield* Effect.promise(() => resumedPolled);
+      const f5 = yield* Effect.forkChild(r5.forkSession("sess-5"), { startImmediately: true });
+      yield* Effect.yieldNow;
+      assert.notInclude(events, "fork:r5");
+      serverReady = true;
+      yield* Fiber.join(f4);
+      yield* Fiber.join(f5);
+      assert.include(events, "resume:r4");
+      assert.include(events, "fork:r5");
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
   // regression: #57798 agy takes concurrent prompts in any order, so dispatch alone was too early
   it.effect("holds a steer until agy works on the prompt before it", () =>
     Effect.gen(function* () {
