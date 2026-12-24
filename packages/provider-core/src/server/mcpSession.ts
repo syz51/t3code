@@ -14,6 +14,8 @@ import type * as Effect from "effect/Effect";
  * freeze their toolbox per turn).
  */
 export const MCP_TOOL_EXPOSURE_HEADER = "t3-tool-exposure";
+/** Sent by adapters whose client enforces a shorter MCP tool-call timeout than long-waiting tools. */
+export const MCP_TOOL_TIMEOUT_MS_HEADER = "t3-mcp-tool-timeout-ms";
 /** Sent on Codex's direct-only MCP registration so `tools/list` returns only its direct pair. */
 export const MCP_DIRECT_TOOLS_HEADER = "t3-direct-tools";
 export const CODEX_DIRECT_ONLY_T3_TOOLS = ["t3_thread_wait", "delegate_task"] as const;
@@ -28,6 +30,14 @@ export function parseMcpToolExposureMode(
 ): McpToolExposureMode | undefined {
   const trimmed = value?.trim();
   return trimmed === "deferred" || trimmed === "deferred-proxy" ? trimmed : undefined;
+}
+
+export function parseMcpToolTimeoutMs(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
 /**

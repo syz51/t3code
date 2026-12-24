@@ -897,7 +897,10 @@ export const make = Effect.gen(function* () {
         if (item.runId !== null && recoveredNonterminalRunIds.has(item.runId)) {
           continue;
         }
-        if (!isBackgroundCapableTurnItemType(item.type)) {
+        if (
+          !isBackgroundCapableTurnItemType(item.type) &&
+          !(item.type === "secret_request" && item.secretStatus === "pending")
+        ) {
           continue;
         }
         if (!isNonterminalTurnItemStatus(item.status) || isAppOwnedDelegationItem(item)) {

@@ -14,6 +14,7 @@ import {
   ProviderInstanceId,
   RunAttemptId,
   RunId,
+  SECRET_REQUEST_PENDING_NOTE,
   SECRET_REQUEST_UNSAVED_NOTE,
   ThreadId,
   type ThreadPullRequestLink,
@@ -36,6 +37,7 @@ import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import * as SecretRequests from "../secrets/SecretRequests.ts";
 import type * as McpInvocationContext from "./McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
@@ -80,20 +82,21 @@ const layerBase = McpToolkitSupport.makeMcpTestBaseLayer({
 
 const layerService = (
   threads: Partial<ThreadManagementService.ThreadManagementService["Service"]>,
-) =>
-  OrchestratorMcpService.layer.pipe(
-    Layer.provide(
-      Layer.effect(
-        ThreadManagementService.ThreadManagementService,
-        Effect.map(ThreadManagementService.ThreadManagementService, (real) =>
-          ThreadManagementService.ThreadManagementService.of({
-            ...real,
-            ...threads,
-          }),
-        ),
-      ),
+) => {
+  const layerThreads = Layer.effect(
+    ThreadManagementService.ThreadManagementService,
+    Effect.map(ThreadManagementService.ThreadManagementService, (real) =>
+      ThreadManagementService.ThreadManagementService.of({
+        ...real,
+        ...threads,
+      }),
     ),
   );
+  return OrchestratorMcpService.layer.pipe(
+    Layer.provide(Layer.fresh(SecretRequests.layer).pipe(Layer.provide(layerThreads))),
+    Layer.provide(layerThreads),
+  );
+};
 
 function makeShell(input: {
   readonly threadId: ThreadId;
@@ -1490,6 +1493,149 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
         expect(records.every((command) => command.nodeId === originalRoot)).toBe(true);
       }).pipe(Effect.provide(layer));
     }),
+  );
+
+  it.effect(
+    "requestSecret detaches before a short client MCP timeout without cancelling and preserves full waits for Claude/Codex",
+    () =>
+      Effect.gen(function* () {
+        const dispatched: Array<OrchestrationV2ServerCommand> = [];
+        const cardStatuses = new Map<TurnItemId, "pending" | "saved" | "declined" | "cancelled">();
+        const shell = makeShell({ threadId: parentThreadId, title: "Parent" });
+        const projection = () =>
+          makeProjection(shell, {
+            runs: [makeRun({ id: activeRunId, ordinal: 1, status: "running", rootNodeId: taskId })],
+            turnItems: Array.from(cardStatuses.entries(), ([id, secretStatus]) =>
+              makeSecretRequestItem({
+                id,
+                threadId: parentThreadId,
+                runId: activeRunId,
+                secretStatus,
+              }),
+            ),
+          });
+        const layer = layerService({
+          getThreadRecords: () => Effect.sync(projection),
+          getThreadShell: () => Effect.succeed(shell),
+          dispatch: (command) =>
+            Effect.sync(() => {
+              dispatched.push(command);
+              if (command.type === "secret_request.record") {
+                const current = cardStatuses.get(command.turnItemId);
+                if (current === undefined || current === "pending") {
+                  cardStatuses.set(command.turnItemId, command.secretStatus);
+                }
+              }
+              return emptyDispatchResult;
+            }),
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const antigravityScope: McpInvocationContext.McpInvocationScope = {
+            ...makeScope(),
+            toolCallTimeoutMs: 180_000,
+          };
+
+          // 1. Long wait on Antigravity returns pending at 2m30s (30s before 3m0s deadline) and leaves the card open.
+          const longWait = yield* service
+            .requestSecret(antigravityScope, {
+              label: "Zenodo token",
+              reason: "Uploads the release archive.",
+              clientRequestId: "zenodo-long",
+              timeoutMs: 600_000,
+            })
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* TestClock.adjust("149 seconds");
+          expect(longWait.pollUnsafe()).toBeUndefined();
+          yield* TestClock.adjust("1 second");
+          expect(yield* Fiber.join(longWait)).toEqual({
+            status: "pending",
+            note: SECRET_REQUEST_PENDING_NOTE,
+          });
+          const longCard = dispatched.find(
+            (command) =>
+              command.type === "secret_request.record" && command.label === "Zenodo token",
+          );
+          expect(longCard).toBeDefined();
+          if (longCard?.type === "secret_request.record") {
+            expect(cardStatuses.get(longCard.turnItemId)).toBe("pending");
+            // Still pending past the 3m0s Antigravity client limit.
+            yield* TestClock.adjust("1 minute");
+            expect(cardStatuses.get(longCard.turnItemId)).toBe("pending");
+            // Closes cleanly once the full 10m timeout elapses.
+            yield* TestClock.adjust("7 minutes");
+            expect(cardStatuses.get(longCard.turnItemId)).toBe("cancelled");
+          }
+
+          // 2. Retrying with the same clientRequestId reattaches to the same detached card.
+          const retryFirst = yield* service
+            .requestSecret(antigravityScope, {
+              label: "PyPI token",
+              reason: "Publishes the package.",
+              clientRequestId: "pypi-retry",
+              timeoutMs: 600_000,
+            })
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* TestClock.adjust("150 seconds");
+          expect(yield* Fiber.join(retryFirst)).toEqual({
+            status: "pending",
+            note: SECRET_REQUEST_PENDING_NOTE,
+          });
+          const retrySecond = yield* service
+            .requestSecret(antigravityScope, {
+              label: "PyPI token",
+              reason: "Publishes the package.",
+              clientRequestId: "pypi-retry",
+              timeoutMs: 600_000,
+            })
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          const pypiCard = dispatched.find(
+            (command) => command.type === "secret_request.record" && command.label === "PyPI token",
+          );
+          expect(pypiCard).toBeDefined();
+          if (pypiCard?.type === "secret_request.record") {
+            cardStatuses.set(pypiCard.turnItemId, "declined");
+          }
+          yield* TestClock.adjust("1 second");
+          expect(yield* Fiber.join(retrySecond)).toEqual({
+            status: "declined",
+            note: SECRET_REQUEST_UNSAVED_NOTE.declined,
+          });
+
+          // 3. Explicit timeout shorter than the 2m30s slice still times out and cancels normally.
+          const shortWait = yield* service
+            .requestSecret(antigravityScope, {
+              label: "Short token",
+              reason: "Quick check.",
+              clientRequestId: "short-wait",
+              timeoutMs: 60_000,
+            })
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* TestClock.adjust("60 seconds");
+          expect(yield* Fiber.join(shortWait)).toEqual({
+            status: "timed_out",
+            note: SECRET_REQUEST_UNSAVED_NOTE.timed_out,
+          });
+
+          // 4. Without toolCallTimeoutMs (Claude/Codex), a 10m wait stays open past 3m0s and cancels at 10m.
+          const claudeCodexWait = yield* service
+            .requestSecret(makeScope(), {
+              label: "Codex token",
+              reason: "Standard blocking wait.",
+              clientRequestId: "codex-wait",
+              timeoutMs: 600_000,
+            })
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* TestClock.adjust("4 minutes");
+          expect(claudeCodexWait.pollUnsafe()).toBeUndefined();
+          yield* TestClock.adjust("6 minutes");
+          expect(yield* Fiber.join(claudeCodexWait)).toEqual({
+            status: "timed_out",
+            note: SECRET_REQUEST_UNSAVED_NOTE.timed_out,
+          });
+        }).pipe(Effect.provide(layer));
+      }),
   );
 
   it.effect("provider-run subagents are read-only to sends; delegate_task children are not", () =>

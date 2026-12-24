@@ -46,6 +46,10 @@ export type SecretStorePastedInput = typeof SecretStorePastedInput.Type;
 export const SecretStorePastedResult = Schema.Struct({ file: Schema.String });
 export type SecretStorePastedResult = typeof SecretStorePastedResult.Type;
 
+/** What the agent reads when a secret card outlives a client's short MCP tool-call timeout. */
+export const SECRET_REQUEST_PENDING_NOTE =
+  "The secret card is still open and waiting for the user. End your turn now without asking in chat or calling request_secret again; T3 Code will send the result to this thread as soon as the user answers.";
+
 /** What the agent reads when its card ends without a secret. */
 export const SECRET_REQUEST_UNSAVED_NOTE = {
   declined:

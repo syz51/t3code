@@ -82,7 +82,9 @@ import {
   CODEX_DIRECT_ONLY_T3_TOOL_SET,
   MCP_DIRECT_TOOLS_HEADER,
   MCP_TOOL_EXPOSURE_HEADER,
+  MCP_TOOL_TIMEOUT_MS_HEADER,
   parseMcpToolExposureMode,
+  parseMcpToolTimeoutMs,
 } from "@t3tools/provider-core/server/mcpSession";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
@@ -483,6 +485,10 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const forge =
       limited.thread === undefined ? undefined : yield* lookupForge(limited.thread.threadId);
     const toolExposure = parseMcpToolExposureMode(request.headers[MCP_TOOL_EXPOSURE_HEADER]);
+    const toolCallTimeoutMs =
+      limited.thread === undefined
+        ? undefined
+        : parseMcpToolTimeoutMs(request.headers[MCP_TOOL_TIMEOUT_MS_HEADER]);
     return {
       ...limited,
       questionCursor:
@@ -496,6 +502,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       origin,
       ...(forge === undefined ? {} : { forge }),
       ...(toolExposure === undefined ? {} : { toolExposure }),
+      ...(toolCallTimeoutMs === undefined ? {} : { toolCallTimeoutMs }),
     };
   });
   // Untraced: a span here would wrap the tool call; the HTTP server span already covers it.

@@ -909,18 +909,20 @@ Conventions:
 
 ### C-M5. `request_secret` flow
 
-- Owner: upstream
-- Stored in: a `secret_request` turn item in the event stream (`secretStatus`), the secret store (outside my files, `apps/server/src/secrets/SecretRequests.ts`), and the waiting fiber in memory
-- States: `pending`; `saved`; `cancelled`; `timed_out`
+- Owner: fork (extends upstream for short client MCP tool-call deadlines)
+- Stored in: a `secret_request` turn item in the event stream (`secretStatus`), the secret store (`apps/server/src/secrets/SecretRequests.ts`), and either the waiting fiber in memory or a detached pending-card entry with a scoped expiration timer in `SecretRequests`
+- States: `pending` (attached or detached); `saved`; `declined`; `cancelled`; `timed_out`
 - Transitions:
-  - (none) -> pending: `requestSecret` records the card (`apps/server/src/mcp/OrchestratorMcpService.ts:2162-2312`).
-  - pending -> saved | cancelled: found by the polling loop (`apps/server/src/mcp/OrchestratorMcpService.ts:2240-2268`).
-  - pending -> timed_out: time limit (`apps/server/src/mcp/OrchestratorMcpService.ts:2270-2274`); the card is closed (`2234-2238`).
-- Restart: the waiting fiber is lost. Recovery in area A sets a pending card to `cancelled` (`apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts:158-159`). The secret store sweeps expired requests and files at startup (`apps/server/src/secrets/SecretRequests.ts:346-385`).
-- Explicit or implicit: implicit; the card status, the store and the waiting fiber are three places that one polling loop keeps in step.
+  - (none) -> pending: `requestSecret` records the card (`apps/server/src/mcp/OrchestratorMcpService.ts`).
+  - pending (attached) -> saved | declined | cancelled: found by the polling loop; for Claude/Codex (no `toolCallTimeoutMs`), waits up to `timeoutMs` (1 s to 60 min, default 10 min) and closes as `cancelled` on timeout or abort.
+  - pending (attached) -> pending (detached): when the caller's MCP session declares `t3-mcp-tool-timeout-ms` (Antigravity `180000` ms) and `timeoutMs` exceeds the safe wait slice (`2m30s`), `SecretRequests.detach` keeps the card open until `expiresAt` and `request_secret` returns `{ status: "pending", note }` before the client deadline fires. A retry with the same `clientRequestId` in the same run calls `SecretRequests.reattach` to resume waiting on the same card.
+  - pending (detached) -> saved | declined: `SecretRequests.answer` accepts the answer even after the originating run completes (unless archived/deleted or expired) and wakes the thread via `message.dispatch` with only the `secretRef` or owner-only `file`/`files` path (never the secret value).
+  - pending (detached) -> cancelled: the scoped expiration timer closes the card at `expiresAt`.
+- Restart: the waiting fiber and in-memory detached-card map are lost. Graceful shutdown closes remaining detached cards via `SecretRequests`'s layer finalizer, and startup recovery in `ProviderRuntimeRecoveryService` closes pending `secret_request` cards on both active and completed runs (`apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts`, `apps/server/src/orchestration-v2/ProjectionStore.ts`). The secret store sweeps expired requests and files at startup (`apps/server/src/secrets/SecretRequests.ts`).
+- Explicit or implicit: implicit; the card status, the store and the waiting fiber (or detached-card entry) are three places kept in step under `SecretRequests`'s `answerLock`.
 - Gaps:
   - **C-G5.1** [state lost on a crash or restart] A card could stay `pending` for ever after a restart, with no tool call waiting on it. **Verdict:** refuted.
-    - Evidence: existing test `apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.test.ts:421` ("recovery closes a secret card's form but leaves a link card open"), command C6, exit 0.
+    - Evidence: existing test `apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.test.ts:421` ("recovery closes a secret card's form but leaves a link card open") plus `apps/server/src/orchestration-v2/ProjectionRecovery.test.ts` covering startup recovery of an orphaned detached `secret_request` card on a completed run.
   - **C-G5.2** [unguarded transition] A `timeoutMs` of zero or less could end the wait at once. **Verdict:** refuted.
     - Evidence: the contract limits the value to 1 s through 60 min (`packages/contracts/src/orchestratorMcp.ts:865-867`). This is a schema reading, not a run.
 

@@ -1191,6 +1191,13 @@ export const OrchestratorMcpRequestSecretResult = Schema.Union([
     }),
   }),
   Schema.Struct({
+    status: Schema.Literal("pending").annotate({
+      description:
+        "The card remains open past this client's tool-call timeout. End your turn; T3 Code sends the result to this thread when the user answers.",
+    }),
+    note: Schema.String.annotate({ description: "What to do next." }),
+  }),
+  Schema.Struct({
     status: Schema.Literals(["declined", "cancelled", "timed_out"]).annotate({
       description:
         "declined: user chose not to; don't ask again. cancelled: ended with the run. timed_out: no answer in time. After cancelled or timed_out, ask again with a new `clientRequestId` only if still needed.",

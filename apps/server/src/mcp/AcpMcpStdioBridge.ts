@@ -12,8 +12,10 @@ import { discardResponseBody, responsePayloads } from "@t3tools/shared/mcpRespon
 
 import {
   MCP_TOOL_EXPOSURE_HEADER,
+  MCP_TOOL_TIMEOUT_MS_HEADER,
   type McpToolExposureMode,
   parseMcpToolExposureMode,
+  parseMcpToolTimeoutMs,
 } from "@t3tools/provider-core/server/mcpSession";
 
 /** ACP mandates stdio MCP support; HTTP/SSE support varies. */
@@ -58,6 +60,7 @@ export interface AcpMcpStdioBridgeOptions {
   readonly endpoint: string;
   readonly authorization: string;
   readonly toolExposure?: McpToolExposureMode | undefined;
+  readonly toolCallTimeoutMs?: number | undefined;
   readonly input: NodeJS.ReadableStream;
   readonly output: { write(chunk: string): unknown };
   readonly fetchImplementation?: (url: string, init?: RequestInit) => Promise<Response>;
@@ -313,6 +316,9 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
                 ...(options.toolExposure === undefined
                   ? {}
                   : { [MCP_TOOL_EXPOSURE_HEADER]: options.toolExposure }),
+                ...(options.toolCallTimeoutMs === undefined
+                  ? {}
+                  : { [MCP_TOOL_TIMEOUT_MS_HEADER]: String(options.toolCallTimeoutMs) }),
                 ...(sessionId === null ? {} : { "mcp-session-id": sessionId }),
                 ...(requestProtocolVersion === null
                   ? {}
@@ -463,11 +469,13 @@ export async function runAcpMcpCliFastPath(
   }
   if (command === "acp-mcp-bridge") {
     const toolExposure = parseMcpToolExposureMode(process.env.T3_ACP_MCP_TOOL_EXPOSURE);
+    const toolCallTimeoutMs = parseMcpToolTimeoutMs(process.env.T3_ACP_MCP_TOOL_TIMEOUT_MS);
     await Effect.runPromise(
       runAcpMcpStdioBridge({
         endpoint,
         authorization,
         ...(toolExposure === undefined ? {} : { toolExposure }),
+        ...(toolCallTimeoutMs === undefined ? {} : { toolCallTimeoutMs }),
         input: process.stdin,
         output: process.stdout,
       }),

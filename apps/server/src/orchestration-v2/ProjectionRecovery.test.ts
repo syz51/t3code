@@ -1406,3 +1406,54 @@ it.effect("startup ends the provider turn of a native child root it cancels", ()
     );
   }).pipe(Effect.provide(layerRecoveryTest)),
 );
+
+it.effect("startup recovery closes an orphaned detached secret card on a completed run", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+    const now = yield* DateTime.now;
+    const threadId = yield* createThread("orphaned-detached-secret");
+    const runId = yield* createRun(threadId, "completed", { completedAt: now });
+    const cardId = TurnItemId.make(`turn-item:${threadId}:secret`);
+    yield* projections.apply({
+      id: EventId.make(`event:${threadId}:secret`),
+      type: "turn-item.updated",
+      threadId,
+      runId,
+      nodeId: NodeId.make(`node:${runId}:root`),
+      driver,
+      occurredAt: now,
+      payload: {
+        id: cardId,
+        threadId,
+        runId,
+        nodeId: NodeId.make(`node:${runId}:root`),
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "waiting",
+        title: "Zenodo token",
+        startedAt: now,
+        completedAt: null,
+        updatedAt: now,
+        type: "secret_request",
+        label: "Zenodo token",
+        reason: "Uploads the release.",
+        secretStatus: "pending",
+      },
+    });
+
+    assert.include(yield* projections.getRecoveryThreadIds("runtime"), threadId);
+    yield* recovery.reconcile("startup");
+
+    const projection = yield* projections.getThreadProjection(threadId);
+    const card = projection.turnItems.find((item) => item.id === cardId);
+    assert.equal(card?.type, "secret_request");
+    if (card?.type === "secret_request") {
+      assert.equal(card.status, "cancelled");
+      assert.equal(card.secretStatus, "cancelled");
+    }
+  }).pipe(Effect.provide(layerRecoveryTest)),
+);

@@ -4,20 +4,27 @@
 // A secret the user pasted in chat goes straight to such a file, with no card.
 import {
   CommandId,
-  SecretRef,
-  SecretRequestError,
+  MessageId,
+  type NodeId,
   type OrchestrationV2TurnItem,
   type ProjectId,
+  type RunId,
+  SECRET_REQUEST_UNSAVED_NOTE,
+  SecretRef,
+  SecretRequestError,
   type SecretReference,
   type SecretRequestAnswerInput,
   type ThreadId,
+  type TurnItemId,
 } from "@t3tools/contracts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Mac from "effect/crypto/Mac";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -71,10 +78,42 @@ function answerValues(
   return entries.length > 0 && entries.length === Object.keys(values).length ? entries : undefined;
 }
 
+export interface DetachedSecretRequestInput {
+  readonly threadId: ThreadId;
+  readonly turnItemId: TurnItemId;
+  readonly runId: RunId;
+  readonly nodeId: NodeId;
+  readonly label: string;
+  readonly reason: string;
+  readonly url?: string | undefined;
+  readonly placeholder?: string | undefined;
+  readonly delivery?: "file" | undefined;
+  readonly fields?: SecretRequestItem["fields"];
+  readonly expiresAt: number;
+}
+
+export type DetachSecretRequestResult =
+  | { readonly kind: "detached" }
+  | { readonly kind: "answered"; readonly status: "saved" | "declined" }
+  | { readonly kind: "cancelled_in_run" }
+  | { readonly kind: "cancelled" }
+  | { readonly kind: "timed_out" };
+
 export class SecretRequests extends Context.Service<
   SecretRequests,
   {
     readonly answer: (input: SecretRequestAnswerInput) => Effect.Effect<void, SecretRequestError>;
+    /**
+     * Keeps a pending secret card alive after a client's short MCP tool-call wait slice ends:
+     * answers submitted before `expiresAt` wake the thread with only the ref or file path.
+     */
+    readonly detach: (
+      input: DetachedSecretRequestInput,
+    ) => Effect.Effect<DetachSecretRequestResult, SecretRequestError>;
+    /** Cancels a detached card's timer when a retried call resumes waiting on the same card. */
+    readonly reattach: (input: {
+      readonly turnItemId: TurnItemId;
+    }) => Effect.Effect<Option.Option<number>>;
     readonly savedRef: (input: {
       readonly threadId: ThreadId;
       readonly turnItemId: string;
@@ -104,6 +143,7 @@ export class SecretRequests extends Context.Service<
 >()("t3/secrets/SecretRequests") {}
 
 const make = Effect.gen(function* () {
+  const serviceScope = yield* Effect.scope;
   const store = yield* ServerSecretStore.ServerSecretStore;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -111,6 +151,31 @@ const make = Effect.gen(function* () {
   const resolver = yield* SecretResolver.SecretResolver;
   // Beside the store's own files so the same owner-only directory and cleanup rules apply.
   const filesDir = store.directory === undefined ? undefined : path.join(store.directory, "files");
+
+  interface DetachedCardEntry extends DetachedSecretRequestInput {
+    readonly token: number;
+    readonly expirationFiber: Fiber.Fiber<void>;
+  }
+  const detachedCards = new Map<TurnItemId, DetachedCardEntry>();
+  let nextDetachToken = 0;
+
+  const clearDetached = (turnItemId: TurnItemId) => {
+    const existing = detachedCards.get(turnItemId);
+    if (existing === undefined) return Effect.void;
+    detachedCards.delete(turnItemId);
+    return Fiber.interrupt(existing.expirationFiber);
+  };
+
+  yield* Effect.addFinalizer(() =>
+    Effect.gen(function* () {
+      const remaining = Array.from(detachedCards.values());
+      detachedCards.clear();
+      yield* Effect.forEach(remaining, (entry) => closeDetachedCard(entry), {
+        concurrency: 4,
+        discard: true,
+      }).pipe(Effect.timeoutOption("5 seconds"), Effect.ignore);
+    }),
+  );
 
   const mac = yield* Mac.Mac;
   // Keyed by the salt's hex text, as refs saved by earlier versions were.
@@ -157,6 +222,170 @@ const make = Effect.gen(function* () {
   // One answer at a time: fields are stored one by one, so two racing answers could otherwise
   // each keep some of their values on one card.
   const answerLock = yield* Semaphore.make(1);
+
+  const closeDetachedCard = (entry: DetachedSecretRequestInput) =>
+    threadManagement
+      .dispatch({
+        type: "secret_request.record",
+        commandId: CommandId.make(`secret-request:${entry.turnItemId}:expired`),
+        threadId: entry.threadId,
+        runId: entry.runId,
+        nodeId: entry.nodeId,
+        turnItemId: entry.turnItemId,
+        label: entry.label,
+        reason: entry.reason,
+        ...(entry.url === undefined ? {} : { url: entry.url }),
+        ...(entry.placeholder === undefined ? {} : { placeholder: entry.placeholder }),
+        ...(entry.delivery === undefined ? {} : { delivery: entry.delivery }),
+        ...(entry.fields === undefined ? {} : { fields: entry.fields }),
+        secretStatus: "cancelled",
+      })
+      .pipe(
+        Effect.asVoid,
+        Effect.catch((error) =>
+          Effect.logWarning("Could not close an expired detached secret request card", {
+            errorTag: error._tag,
+          }),
+        ),
+      );
+
+  const expireDetached = Effect.fn("SecretRequests.expireDetached")(function* (
+    turnItemId: TurnItemId,
+    token: number,
+  ) {
+    const entry = detachedCards.get(turnItemId);
+    if (entry === undefined || entry.token !== token) return;
+    detachedCards.delete(turnItemId);
+    yield* closeDetachedCard(entry);
+  }, answerLock.withPermits(1));
+
+  const detach: SecretRequests["Service"]["detach"] = Effect.fn("SecretRequests.detach")(function* (
+    input,
+  ) {
+    const records = yield* threadManagement
+      .getThreadRecords(input.threadId, ["runs", "turnItems"], {
+        turnItemTypes: ["secret_request"],
+        messageRoles: [],
+      })
+      .pipe(Effect.mapError((cause) => new SecretRequestError({ reason: "load_failed", cause })));
+    const item = records.turnItems.find((candidate) => candidate.id === input.turnItemId);
+    const run = records.runs.find((candidate) => candidate.id === input.runId);
+    if (item?.type === "secret_request" && item.secretStatus !== "pending") {
+      yield* clearDetached(input.turnItemId);
+      if (item.secretStatus !== "cancelled") {
+        return { kind: "answered" as const, status: item.secretStatus };
+      }
+      return run !== undefined &&
+        !ThreadManagementService.isTerminalRunStatus(run.status) &&
+        run.rootNodeId === input.nodeId
+        ? { kind: "cancelled_in_run" as const }
+        : { kind: "cancelled" as const };
+    }
+    if (
+      run === undefined ||
+      ThreadManagementService.isTerminalRunStatus(run.status) ||
+      run.rootNodeId !== input.nodeId
+    ) {
+      yield* clearDetached(input.turnItemId);
+      return { kind: "cancelled" as const };
+    }
+    const remainingMs = input.expiresAt - (yield* Clock.currentTimeMillis);
+    if (remainingMs <= 0) {
+      yield* clearDetached(input.turnItemId);
+      return { kind: "timed_out" as const };
+    }
+    yield* clearDetached(input.turnItemId);
+    const token = ++nextDetachToken;
+    const expirationFiber = yield* Effect.sleep(Duration.millis(remainingMs)).pipe(
+      Effect.andThen(expireDetached(input.turnItemId, token)),
+      Effect.forkIn(serviceScope),
+    );
+    detachedCards.set(input.turnItemId, { ...input, token, expirationFiber });
+    return { kind: "detached" as const };
+  }, answerLock.withPermits(1));
+
+  const reattach: SecretRequests["Service"]["reattach"] = Effect.fn("SecretRequests.reattach")(
+    function* (input) {
+      const existing = detachedCards.get(input.turnItemId);
+      if (existing === undefined) return Option.none<number>();
+      detachedCards.delete(input.turnItemId);
+      yield* Fiber.interrupt(existing.expirationFiber);
+      return Option.some(existing.expiresAt);
+    },
+    answerLock.withPermits(1),
+  );
+
+  const deliverDetachedWake = Effect.fn("SecretRequests.deliverDetachedWake")(function* (input: {
+    readonly threadId: ThreadId;
+    readonly item: SecretRequestItem & { readonly runId: RunId };
+    readonly secretStatus: "saved" | "declined";
+  }) {
+    const { threadId, item, secretStatus } = input;
+    const writtenFiles: Array<string> = [];
+    const cleanup =
+      secretStatus !== "saved"
+        ? Effect.void
+        : removeAnswered(threadId, item).pipe(
+            Effect.andThen(
+              Effect.forEach(
+                writtenFiles,
+                (file) => fileSystem.remove(file, { force: true }).pipe(Effect.ignore),
+                { discard: true },
+              ),
+            ),
+          );
+    let wakeText: string;
+    if (secretStatus !== "saved") {
+      wakeText = `The user declined the secret request "${item.label}". ${SECRET_REQUEST_UNSAVED_NOTE.declined}`;
+    } else if (item.delivery === "file") {
+      const saved = yield* saveToFile({ threadId, turnItemId: item.id }).pipe(
+        Effect.onError(() => cleanup),
+      );
+      if ("file" in saved) {
+        writtenFiles.push(saved.file);
+        wakeText = `The user saved the secret for "${item.label}" in owner-only file \`${saved.file}\`. Read it inside commands and never print it (deleted after 24 hours).`;
+      } else {
+        writtenFiles.push(...Object.values(saved.files));
+        const entries = Object.entries(saved.files)
+          .map(([name, file]) => `${name}=\`${file}\``)
+          .join(", ");
+        wakeText = `The user saved the secrets for "${item.label}" in owner-only files: ${entries}. Read them inside commands and never print them (deleted after 24 hours).`;
+      }
+    } else {
+      const ref = yield* savedRef({ threadId, turnItemId: item.id });
+      if (Option.isNone(ref)) {
+        yield* cleanup;
+        return yield* new SecretRequestError({ reason: "record_failed" });
+      }
+      wakeText = `The user saved the secret for "${item.label}". Use one-use secretRef \`${ref.value}\` with the tool that accepts it (never ask for or print the secret).`;
+    }
+    yield* threadManagement
+      .dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`secret-request:${item.id}:wake:${secretStatus}`),
+        threadId,
+        messageId: MessageId.make(`message:secret-request:${item.id}`),
+        text: wakeText,
+        notification: {
+          source: { kind: "background_task" },
+          outcome: secretStatus === "saved" ? "completed" : "cancelled",
+          summary:
+            secretStatus === "saved"
+              ? `Saved secret for ${item.label}`
+              : `Declined secret for ${item.label}`,
+          sourceRunId: item.runId,
+        },
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+      })
+      .pipe(
+        Effect.mapError((cause) => new SecretRequestError({ reason: "record_failed", cause })),
+        Effect.onError(() => cleanup),
+      );
+  });
+
   const answer: SecretRequests["Service"]["answer"] = Effect.fn("SecretRequests.answer")(function* (
     input,
   ) {
@@ -174,11 +403,27 @@ const make = Effect.gen(function* () {
     if (item?.type !== "secret_request" || item.runId === null || item.nodeId === null) {
       return yield* new SecretRequestError({ reason: "not_found" });
     }
+    const detached = detachedCards.get(item.id);
     if (item.secretStatus !== "pending") {
+      yield* clearDetached(item.id);
       return yield* new SecretRequestError({ reason: "already_answered" });
     }
     const run = records.runs.find((candidate) => candidate.id === item.runId);
-    if (run === undefined || ThreadManagementService.isTerminalRunStatus(run.status)) {
+    if (detached !== undefined) {
+      const now = yield* Clock.currentTimeMillis;
+      if (
+        records.thread.archivedAt !== null ||
+        records.thread.deletedAt !== null ||
+        now > detached.expiresAt
+      ) {
+        yield* clearDetached(item.id);
+        yield* closeDetachedCard(detached);
+        return yield* new SecretRequestError({ reason: "agent_stopped" });
+      }
+      if (item.delivery === "file" && input.answer.type !== "decline" && filesDir === undefined) {
+        return yield* new SecretRequestError({ reason: "store_failed" });
+      }
+    } else if (run === undefined || ThreadManagementService.isTerminalRunStatus(run.status)) {
       return yield* new SecretRequestError({ reason: "agent_stopped" });
     }
     // Overwrite before recording under answerLock so retries replace stale values from failed attempts.
@@ -250,7 +495,7 @@ const make = Effect.gen(function* () {
           values !== undefined ? removeAnswered(input.threadId, item) : Effect.void,
         ),
       );
-    if (values === undefined) return;
+    if (values === undefined && detached === undefined) return;
     // The wait may have closed the card; delete unrecorded answers because no one receives their refs.
     const recorded = yield* threadManagement
       .getThreadRecords(input.threadId, ["turnItems"], {
@@ -259,10 +504,25 @@ const make = Effect.gen(function* () {
       })
       .pipe(Effect.mapError((cause) => new SecretRequestError({ reason: "record_failed", cause })));
     const card = recorded.turnItems.find((candidate) => candidate.id === item.id);
-    if (card?.type === "secret_request" && card.secretStatus !== "saved") {
+    if (values !== undefined && card?.type === "secret_request" && card.secretStatus !== "saved") {
       yield* removeAnswered(input.threadId, item);
+      yield* clearDetached(item.id);
       return yield* new SecretRequestError({ reason: "agent_stopped" });
     }
+    if (detached === undefined) return;
+    yield* clearDetached(item.id);
+    if (
+      values === undefined &&
+      card?.type === "secret_request" &&
+      card.secretStatus !== "declined"
+    ) {
+      return;
+    }
+    yield* deliverDetachedWake({
+      threadId: input.threadId,
+      item: { ...item, runId: item.runId },
+      secretStatus,
+    });
   }, answerLock.withPermits(1));
 
   const savedRef: SecretRequests["Service"]["savedRef"] = Effect.fn("SecretRequests.savedRef")(
@@ -470,7 +730,7 @@ const make = Effect.gen(function* () {
     Effect.forkScoped,
   );
 
-  return SecretRequests.of({ answer, savedRef, consume, saveToFile, savePasted });
+  return SecretRequests.of({ answer, detach, reattach, savedRef, consume, saveToFile, savePasted });
 });
 
 export const layer = Layer.effect(SecretRequests, make);

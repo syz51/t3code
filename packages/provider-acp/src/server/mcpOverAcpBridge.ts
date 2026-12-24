@@ -9,6 +9,7 @@ import type * as AcpSchema from "effect-acp/compat";
 import { responsePayloads } from "@t3tools/shared/mcpResponsePayloads";
 import {
   MCP_TOOL_EXPOSURE_HEADER,
+  MCP_TOOL_TIMEOUT_MS_HEADER,
   type McpToolExposureMode,
 } from "@t3tools/provider-core/server/mcpSession";
 
@@ -74,6 +75,7 @@ export interface AcpMcpOverAcpBridgeOptions {
   readonly endpoint: string;
   readonly authorization: string;
   readonly toolExposure?: McpToolExposureMode | undefined;
+  readonly toolCallTimeoutMs?: number | undefined;
   readonly allocateConnectionId: Effect.Effect<string>;
   readonly fetchImplementation?: (url: string, init?: RequestInit) => Promise<Response>;
 }
@@ -154,6 +156,9 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
                   ...(options.toolExposure === undefined
                     ? {}
                     : { [MCP_TOOL_EXPOSURE_HEADER]: options.toolExposure }),
+                  ...(options.toolCallTimeoutMs === undefined
+                    ? {}
+                    : { [MCP_TOOL_TIMEOUT_MS_HEADER]: String(options.toolCallTimeoutMs) }),
                   ...(connection.sessionId === null
                     ? {}
                     : { "mcp-session-id": connection.sessionId }),
