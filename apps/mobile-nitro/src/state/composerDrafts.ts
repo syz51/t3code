@@ -323,14 +323,16 @@ export function setFreshSessionPending(key: string, pending: boolean): void {
   appAtomRegistry.set(freshSessionFamily(key), pending);
 }
 
-const keepFullHistoryFamily = Atom.family((_key: string) => Atom.make(false).pipe(Atom.keepAlive));
+const keepFullHistoryFamily = Atom.family((_key: string) =>
+  Atom.make<boolean | undefined>(undefined).pipe(Atom.keepAlive),
+);
 
-/** apps/mobile's compact-before-send opt-out: the thread's next send keeps its full history. */
+/** Per-thread compact-before-send override; undefined uses the provider's default. */
 export function keepFullHistoryAtom(key: string) {
   return keepFullHistoryFamily(key);
 }
 
-export function setKeepFullHistory(key: string, keep: boolean): void {
+export function setKeepFullHistory(key: string, keep: boolean | undefined): void {
   appAtomRegistry.set(keepFullHistoryFamily(key), keep);
 }
 

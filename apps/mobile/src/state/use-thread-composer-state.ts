@@ -5,7 +5,11 @@ import * as Dialog from "../components/ui/Dialog";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import { readEnvironmentScope } from "./session";
 import { useAtomValue } from "@effect/atom-react";
-import { compactBeforeSendTokens } from "@t3tools/client-runtime/state/context-window";
+import {
+  compactBeforeSendTokens,
+  defaultKeepFullHistoryForProvider,
+  resolveKeepFullHistory,
+} from "@t3tools/client-runtime/state/context-window";
 import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/shell";
 import {
   runStopRequested,
@@ -147,15 +151,21 @@ import { useAtomCommand } from "./use-atom-command";
 const EMPTY_QUEUE_WORKFLOW_ATOM = Atom.make<null>(null).pipe(
   Atom.withLabel("mobile-thread-queue-workflow:empty"),
 );
-// Threads whose next send keeps the full history instead of compacting first.
-const fullHistoryThreadKeysAtom = Atom.make<Readonly<Record<string, true>>>({}).pipe(
+// Per-thread overrides for whether the next send keeps full history instead of compacting first.
+const keepFullHistoryOverridesAtom = Atom.make<Readonly<Record<string, boolean>>>({}).pipe(
   Atom.keepAlive,
 );
 
-function setKeepFullHistory(threadKey: string, keep: boolean) {
-  const { [threadKey]: kept, ...rest } = appAtomRegistry.get(fullHistoryThreadKeysAtom);
-  if ((kept === true) === keep) return;
-  appAtomRegistry.set(fullHistoryThreadKeysAtom, keep ? { ...rest, [threadKey]: true } : rest);
+function setKeepFullHistory(threadKey: string, keep: boolean | undefined) {
+  const current = appAtomRegistry.get(keepFullHistoryOverridesAtom);
+  if (keep === undefined) {
+    if (!(threadKey in current)) return;
+    const { [threadKey]: _removed, ...rest } = current;
+    appAtomRegistry.set(keepFullHistoryOverridesAtom, rest);
+    return;
+  }
+  if (current[threadKey] === keep) return;
+  appAtomRegistry.set(keepFullHistoryOverridesAtom, { ...current, [threadKey]: keep });
 }
 
 const EMPTY_THREAD_SEQUENCE_ATOM = Atom.make(0);
@@ -501,9 +511,16 @@ export function useThreadComposerState(input: {
     selectedDraft.freshContext === true
       ? null
       : resumeCompactionTokens(modelSelection, "", new Date(nowMinuteMs).toISOString());
-  const fullHistoryThreadKeys = useAtomValue(fullHistoryThreadKeysAtom);
-  const keepFullHistory =
-    selectedThreadKey !== null && fullHistoryThreadKeys[selectedThreadKey] === true;
+  const selectedProviderDriver =
+    modelSelection === null
+      ? null
+      : (serverConfig?.providers.find((entry) => entry.instanceId === modelSelection.instanceId)
+          ?.driver ?? null);
+  const keepFullHistoryOverrides = useAtomValue(keepFullHistoryOverridesAtom);
+  const keepFullHistory = resolveKeepFullHistory(
+    selectedProviderDriver,
+    selectedThreadKey !== null ? keepFullHistoryOverrides[selectedThreadKey] : undefined,
+  );
   const interruptibleRunId = threadRuntimeHasInterruptibleRun(selectedThreadRuntime)
     ? (selectedThreadRuntime?.activeRunId ?? null)
     : null;
@@ -919,11 +936,15 @@ export function useThreadComposerState(input: {
     const metadata = makeQueuedMessageMetadata();
     // A fresh session drops the context a compaction would summarize. Only a send the notice
     // announced compacts, since the notice's minute clock can trail the exact deadline.
+    const keepFullHistoryForSend = resolveKeepFullHistory(
+      provider?.driver ?? null,
+      appAtomRegistry.get(keepFullHistoryOverridesAtom)[threadKey],
+    );
     const compactBeforeSend =
       compactTokens !== null &&
       !freshContext &&
       followUpDispatchMode === null &&
-      appAtomRegistry.get(fullHistoryThreadKeysAtom)[threadKey] !== true &&
+      !keepFullHistoryForSend &&
       resumeCompactionTokens(modelSelection, text, metadata.createdAt) !== null;
     const messageId = MessageId.make(metadata.messageId);
     onWillEnqueue?.();
@@ -951,7 +972,7 @@ export function useThreadComposerState(input: {
     if (freshContext) setFreshSessionPending(threadKey, false);
     enqueuePromise.then(
       () => {
-        setKeepFullHistory(threadKey, false);
+        setKeepFullHistory(threadKey, undefined);
         scheduleUnusedComposerAttachmentCleanup(attachments);
       },
       (error: unknown) => {
@@ -1102,7 +1123,14 @@ export function useThreadComposerState(input: {
         : {
             tokens: compactTokens,
             keepFullHistory,
-            toggleKeepFullHistory: () => setKeepFullHistory(selectedThreadKey, !keepFullHistory),
+            toggleKeepFullHistory: () => {
+              const nextKeep = !keepFullHistory;
+              const defaultKeep = defaultKeepFullHistoryForProvider(selectedProviderDriver);
+              setKeepFullHistory(
+                selectedThreadKey,
+                nextKeep === defaultKeep ? undefined : nextKeep,
+              );
+            },
           },
     composerDraftKey,
     followUpBehavior,

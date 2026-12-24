@@ -252,8 +252,25 @@ it("shows the composer compact chip above threshold and clears it after compacti
     .getByRole("button", { name: "Compact 215k tokens of history before sending" })
     .element() as HTMLButtonElement;
   expect(compactToggle).toHaveAttribute("aria-pressed", "true");
+  expect(screen.getByRole("button", { name: "Compact and send" }).element()).toBeVisible();
   await act(() => compactToggle.click());
   expect(onToggleKeepFullHistory).toHaveBeenCalledTimes(1);
+
+  await screen.rerender(
+    <ComposerPrimaryActions
+      {...props}
+      isRunning={false}
+      canInterrupt={false}
+      hasSendableContent
+      compactBeforeSendTokens={215_000}
+      keepFullHistory={true}
+      onToggleKeepFullHistory={onToggleKeepFullHistory}
+    />,
+  );
+  expect(
+    screen.getByRole("button", { name: "Compact 215k tokens of history before sending" }).element(),
+  ).toHaveAttribute("aria-pressed", "false");
+  expect(screen.getByRole("button", { name: "Submit message" }).element()).toBeVisible();
 
   await screen.rerender(
     <ComposerPrimaryActions

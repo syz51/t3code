@@ -432,10 +432,12 @@ import { modelFallbackBannerItem } from "./chat/ComposerUsageLimits";
 import { ComposerSurface } from "./chat/ComposerSurface";
 import { hasAvailableCompactionProvider } from "./chat/compaction.logic";
 import {
+  defaultKeepFullHistoryForProvider,
   deriveLatestContextWindowSnapshot,
   hasDismissedResumeCompaction,
   keptProviderTurns,
   latestProviderTurnTokenUsage,
+  resolveKeepFullHistory,
   resumeCompactionAvailableAtMs,
 } from "@t3tools/client-runtime/state/context-window";
 import {
@@ -3120,16 +3122,24 @@ export default function ChatView(props: ChatViewProps) {
   const resumeCompactionAvailable = useDeadlinePassed(resumeCompactionDeadlineMs);
   const resumeCompactionTokens =
     activeContextWindow && resumeCompactionAvailable ? activeContextWindow.usedTokens : null;
-  const [fullHistoryThreadKeys, setFullHistoryThreadKeys] = useState<ReadonlySet<string>>(
-    () => new Set(),
+  const [keepFullHistoryOverrides, setKeepFullHistoryOverrides] = useState<
+    ReadonlyMap<string, boolean>
+  >(() => new Map());
+  const keepFullHistory = resolveKeepFullHistory(
+    selectedProvider,
+    keepFullHistoryOverrides.get(routeThreadKey),
   );
-  const keepFullHistory = fullHistoryThreadKeys.has(routeThreadKey);
-  const setKeepFullHistory = (threadKey: string, keep: boolean) => {
-    setFullHistoryThreadKeys((current) => {
-      if (current.has(threadKey) === keep) return current;
-      const next = new Set(current);
-      if (keep) next.add(threadKey);
-      else next.delete(threadKey);
+  const setKeepFullHistory = (threadKey: string, keep: boolean | undefined) => {
+    setKeepFullHistoryOverrides((current) => {
+      if (keep === undefined) {
+        if (!current.has(threadKey)) return current;
+        const next = new Map(current);
+        next.delete(threadKey);
+        return next;
+      }
+      if (current.get(threadKey) === keep) return current;
+      const next = new Map(current);
+      next.set(threadKey, keep);
       return next;
     });
   };
@@ -3145,7 +3155,9 @@ export default function ChatView(props: ChatViewProps) {
   });
   const toggleKeepFullHistory = () => {
     cancelHeldComposerSend(composerDraftTargetKey);
-    setKeepFullHistory(routeThreadKey, !keepFullHistory);
+    const nextKeep = !keepFullHistory;
+    const defaultKeep = defaultKeepFullHistoryForProvider(selectedProvider);
+    setKeepFullHistory(routeThreadKey, nextKeep === defaultKeep ? undefined : nextKeep);
   };
   const toggleKeepFullHistoryStable = useStableCallback(toggleKeepFullHistory);
   const armFreshSessionStable = useStableCallback(() => armFreshSession(routeThreadKey));

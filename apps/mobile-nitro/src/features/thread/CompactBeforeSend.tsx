@@ -1,5 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
-import { compactBeforeSendTokens } from "@t3tools/client-runtime/state/context-window";
+import {
+  compactBeforeSendTokens,
+  defaultKeepFullHistoryForProvider,
+  resolveKeepFullHistory,
+} from "@t3tools/client-runtime/state/context-window";
 import type { ModelSelection, ScopedThreadRef, ServerConfig } from "@t3tools/contracts";
 import { formatTokens } from "@t3tools/shared/usageFormat";
 import { Atom } from "effect/reactivity";
@@ -64,10 +68,21 @@ export function useCompactBeforeSend(
     (thread) =>
       inputs.enabled ? tokensFor(thread, inputs, "", new Date(nowMs).toISOString()) : null,
   );
-  const keepFullHistory = useAtomValue(keepFullHistoryAtom(composerKey));
+  const providerDriver =
+    inputs.selection === null || inputs.config === null
+      ? null
+      : (inputs.config.providers.find((entry) => entry.instanceId === inputs.selection?.instanceId)
+          ?.driver ?? null);
+  const keepFullHistoryOverride = useAtomValue(keepFullHistoryAtom(composerKey));
+  const keepFullHistory = resolveKeepFullHistory(providerDriver, keepFullHistoryOverride);
+  const defaultKeepFullHistory = defaultKeepFullHistoryForProvider(providerDriver);
   return {
     tokens,
     keepFullHistory,
+    toggleKeepFullHistory: () => {
+      const nextKeep = !keepFullHistory;
+      setKeepFullHistory(composerKey, nextKeep === defaultKeepFullHistory ? undefined : nextKeep);
+    },
     /** Whether sending `text` now compacts first; checked at the exact send time. */
     compactsOnSend: (text: string): boolean =>
       tokens !== null &&
@@ -83,9 +98,9 @@ export function useCompactBeforeSend(
 
 /** apps/mobile's compact control by the model chip: highlighted while the next send compacts. */
 export function CompactBeforeSendControl(props: {
-  readonly composerKey: string;
   readonly tokens: number;
   readonly keepFullHistory: boolean;
+  readonly onToggle: () => void;
   readonly enabled: boolean;
 }) {
   const theme = useTheme();
@@ -95,7 +110,7 @@ export function CompactBeforeSendControl(props: {
   return (
     <Pressable
       onPress={() => {
-        if (props.enabled) setKeepFullHistory(props.composerKey, compacts);
+        if (props.enabled) props.onToggle();
       }}
       layout={{
         flexDirection: "row",

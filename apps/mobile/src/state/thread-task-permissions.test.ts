@@ -284,6 +284,7 @@ beforeEach(() => {
   state.compactModel = null;
   state.compactDueAt = "";
   state.thread.latestRun = null;
+  state.thread.modelSelection = { instanceId: "codex", model: "gpt-5.4" };
   state.projection = null;
   state.serverConfig = {
     providers: [{ instanceId: "codex", driver: "codex", enabled: true }],
@@ -415,6 +416,79 @@ describe("mobile task permissions", () => {
       expect.not.objectContaining({ compactBeforeSend: true }),
     );
     expect(state.enqueue).toHaveBeenLastCalledWith(expect.objectContaining({ freshContext: true }));
+  });
+
+  it("defaults Antigravity idle compact nudge to opt-in and resets back to opt-in after send", async () => {
+    state.grantedEnvironments.add("secondary");
+    state.serverConfig = {
+      providers: [
+        {
+          instanceId: ProviderInstanceId.make("antigravity"),
+          driver: ProviderDriverKind.make("antigravity"),
+          enabled: true,
+          installed: true,
+          auth: { status: "authenticated" as const },
+          availability: "available" as const,
+          models: [{ slug: "gemini-4-neon" }],
+          slashCommands: [],
+        },
+      ],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: {
+          ...DEFAULT_SERVER_SETTINGS.providerInstances,
+          antigravity: {
+            driver: ProviderDriverKind.make("antigravity"),
+            enabled: true,
+          },
+        },
+      },
+      environment: { capabilities: {} },
+    } as unknown as ServerConfig;
+    state.thread.modelSelection = { instanceId: "antigravity", model: "gemini-4-neon" };
+    state.projection = {
+      thread: {
+        ...state.thread,
+        activeProviderThreadId: null,
+        lineage: { rootThreadId: "thread", parentThreadId: null, relationshipToParent: null },
+      },
+      runs: [],
+      attempts: [],
+      nodes: [],
+      subagents: [],
+      providerSessions: [],
+      providerThreads: [],
+      providerTurns: [],
+      runtimeRequests: [],
+      messages: [],
+      plans: [],
+      turnItems: [],
+      checkpointScopes: [],
+      checkpoints: [],
+      contextHandoffs: [],
+      contextTransfers: [],
+      visibleTurnItems: [],
+      updatedAt: DateTime.makeUnsafe(0),
+    } as unknown as OrchestrationV2ThreadProjection;
+    state.compactModel = "gemini-4-neon";
+    state.compactDueAt = "";
+
+    const composer = useThreadComposerState(NO_SIDE_CHATS);
+    expect(composer.compactBeforeSend?.tokens).toBe(248_000);
+    expect(composer.compactBeforeSend?.keepFullHistory).toBe(true);
+    await composer.onSendMessage();
+    expect(state.enqueue).toHaveBeenLastCalledWith(
+      expect.not.objectContaining({ compactBeforeSend: true }),
+    );
+
+    composer.compactBeforeSend?.toggleKeepFullHistory();
+    const armed = useThreadComposerState(NO_SIDE_CHATS);
+    expect(armed.compactBeforeSend?.keepFullHistory).toBe(false);
+    await armed.onSendMessage();
+    expect(state.enqueue).toHaveBeenLastCalledWith(
+      expect.objectContaining({ compactBeforeSend: true }),
+    );
+    expect(useThreadComposerState(NO_SIDE_CHATS).compactBeforeSend?.keepFullHistory).toBe(true);
   });
 
   it("starts a side chat for /side instead of sending to the thread", async () => {
