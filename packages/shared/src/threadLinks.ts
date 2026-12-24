@@ -385,12 +385,15 @@ export function hasThreadLinks(markdown: string): boolean {
 
 /** The thread id of a tool call's `threadId`, which agents also write as the thread's link. */
 export function threadIdOfToolInput(value: string): string {
+  const trimmed = value.trim();
+  const parsed = UNSAFE_HREF.test(trimmed) ? null : parseThreadLinkHref(trimmed);
+  if (parsed !== null) return parsed.threadId;
   let threadId: string | undefined;
   replaceThreadLinks(value, (link) => {
     threadId ??= link.threadId;
     return undefined;
   });
-  return threadId ?? value.trim();
+  return threadId ?? trimmed;
 }
 
 /** Every thread the markdown's links can name, so their titles are keyed reads. */

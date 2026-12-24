@@ -57,7 +57,11 @@ import {
   MAX_REPORTED_DEPTH,
   toolOutcome,
 } from "../telemetry/ProviderDimensions.ts";
-import { threadLinkRefs } from "@t3tools/shared/threadLinks";
+import {
+  parseThreadLinkHref,
+  threadLinkCandidates,
+  threadLinkRefs,
+} from "@t3tools/shared/threadLinks";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import { compactToolResult } from "./compactResults.ts";
 import * as McpClientInput from "./McpClientInput.ts";
@@ -1509,10 +1513,14 @@ const withAgentWire = Effect.fn("McpHttpServer.withAgentWire")(function* <A, E, 
               McpInvocationContext.McpInvocationContext,
             );
             if (caller === undefined) return options.handle(payload);
-            const linkRef = (value: unknown) =>
-              typeof value === "string"
-                ? threadLinkRefs(value, caller.environmentId)[0]
-                : undefined;
+            const linkRef = (value: unknown) => {
+              if (typeof value !== "string") return undefined;
+              const trimmed = value.trim();
+              const parsed = /[\s<>\\\p{Cc}]/u.test(trimmed) ? null : parseThreadLinkHref(trimmed);
+              return parsed !== null
+                ? threadLinkCandidates(parsed, caller.environmentId)[0]
+                : threadLinkRefs(value, caller.environmentId)[0];
+            };
             const linked = linkRef(payload?.threadId);
             // A link to a thread elsewhere names the environment the call goes to. A tool
             // that reaches no other environment keeps the link, and refuses it as a thread id.
