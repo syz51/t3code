@@ -25,6 +25,7 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import { defineSecretProviderDriver } from "@t3tools/secret-provider-core/server/driver";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import { defineSecretProvider } from "@t3tools/secret-provider-core/shared/definition";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -120,6 +121,7 @@ const withService = <A, E>(
     readonly storedValues: Effect.Effect<ReadonlyArray<string>>;
     readonly storedNames: Effect.Effect<ReadonlyArray<string>>;
     readonly dispatched: Array<OrchestrationV2ServerCommand>;
+    readonly projections: ProjectionStore.ProjectionStoreV2["Service"];
   }) => Effect.Effect<A, E>,
   options: {
     readonly threadId?: ThreadId;
@@ -132,6 +134,7 @@ const withService = <A, E>(
     readonly directory?: string;
     readonly runStatus?: "running" | "completed";
     readonly failedRecords?: number;
+    readonly failMessageDispatch?: boolean;
     readonly resolver?: Layer.Layer<SecretResolver.SecretResolver>;
   } = {},
 ) =>
@@ -183,6 +186,15 @@ const withService = <A, E>(
                   commandId: command.commandId,
                   commandType: command.type,
                   cause: new Error("orchestrator unavailable"),
+                }),
+              );
+            }
+            if (command.type === "message.dispatch" && options.failMessageDispatch === true) {
+              return Effect.fail(
+                new Orchestrator.OrchestratorCommandRejectedError({
+                  commandId: command.commandId,
+                  commandType: command.type,
+                  cause: new Error("wake dispatch rejected"),
                 }),
               );
             }
@@ -408,7 +420,7 @@ const withService = <A, E>(
         Effect.map((entries) => entries.map(([name]) => name)),
         Effect.orDie,
       );
-      return yield* body({ service, storedValues, storedNames, dispatched });
+      return yield* body({ service, storedValues, storedNames, dispatched, projections });
     }).pipe(Effect.provide(layerAll));
   }).pipe(Effect.provide(NodeServices.layer));
 
@@ -839,4 +851,280 @@ it.effect("a pasted secret goes straight to an owner-only file, with no card", (
     yield* withService(() => Effect.void, { directory });
     assert.isFalse(yield* fs.exists(file));
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "detached secret cards survive run completion, wake the thread without leaking values, and expire cleanly",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+
+      // 1. secretRef delivery after originating run completed
+      yield* withService(({ service, dispatched, projections }) =>
+        Effect.gen(function* () {
+          const detached = yield* service.detach({
+            threadId,
+            turnItemId,
+            runId,
+            nodeId: rootNodeId,
+            label: "Zenodo token",
+            reason: "Uploads the dataset.",
+            expiresAt: (yield* Clock.currentTimeMillis) + 10 * 60_000,
+          });
+          assert.deepEqual(detached, { kind: "detached" });
+
+          // Originating turn finishes after receiving `{ status: "pending" }`.
+          yield* projections.apply({
+            id: EventId.make("seed:run-completed"),
+            type: "run.updated",
+            threadId,
+            occurredAt: now,
+            payload: {
+              id: runId,
+              threadId,
+              ordinal: 1,
+              providerInstanceId: instanceId,
+              modelSelection,
+              providerThreadId,
+              userMessageId: MessageId.make("message-1"),
+              rootNodeId,
+              activeAttemptId: attemptId,
+              status: "completed",
+              requestedAt: now,
+              startedAt: now,
+              completedAt: now,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          });
+
+          // User submits past the 3m client deadline (e.g. at 4m).
+          yield* TestClock.adjust("4 minutes");
+          yield* service.answer({
+            threadId,
+            turnItemId,
+            answer: { type: "save", secret: "zenodo_super_secret_value" },
+          });
+
+          const wake = dispatched.find(
+            (
+              command,
+            ): command is Extract<
+              OrchestrationV2ServerCommand,
+              { readonly type: "message.dispatch" }
+            > => command.type === "message.dispatch",
+          );
+          assert.isDefined(wake);
+          assert.notInclude(wake.text, "zenodo_super_secret_value");
+          const refMatch = /secret-ref:[0-9a-f]{32}/.exec(wake.text);
+          assert.isNotNull(refMatch);
+          assert.equal(
+            yield* service.consume({ ref: SecretRef.make(refMatch[0]), projectId }),
+            "zenodo_super_secret_value",
+          );
+        }),
+      );
+
+      // 2. file delivery (single + multi-field) after run completed
+      yield* withService(
+        ({ service, dispatched, projections }) =>
+          Effect.gen(function* () {
+            const detached = yield* service.detach({
+              threadId,
+              turnItemId,
+              runId,
+              nodeId: rootNodeId,
+              label: "API credentials",
+              reason: "Runs the publish command.",
+              delivery: "file",
+              fields: [
+                { name: "email", label: "Email", secret: false },
+                { name: "token", label: "Token" },
+              ],
+              expiresAt: (yield* Clock.currentTimeMillis) + 10 * 60_000,
+            });
+            assert.deepEqual(detached, { kind: "detached" });
+
+            yield* projections.apply({
+              id: EventId.make("seed:run-completed-files"),
+              type: "run.updated",
+              threadId,
+              occurredAt: now,
+              payload: {
+                id: runId,
+                threadId,
+                ordinal: 1,
+                providerInstanceId: instanceId,
+                modelSelection,
+                providerThreadId,
+                userMessageId: MessageId.make("message-1"),
+                rootNodeId,
+                activeAttemptId: attemptId,
+                status: "completed",
+                requestedAt: now,
+                startedAt: now,
+                completedAt: now,
+                checkpointId: null,
+                contextHandoffId: null,
+              },
+            });
+
+            yield* service.answer({
+              threadId,
+              turnItemId,
+              answer: {
+                type: "save",
+                values: { email: "ops@example.com", token: "tok_private_999" },
+              },
+            });
+
+            const wake = dispatched.find(
+              (
+                command,
+              ): command is Extract<
+                OrchestrationV2ServerCommand,
+                { readonly type: "message.dispatch" }
+              > => command.type === "message.dispatch",
+            );
+            assert.isDefined(wake);
+            assert.notInclude(wake.text, "tok_private_999");
+            assert.notInclude(wake.text, "ops@example.com");
+            const tokenPath = /token=`([^`]+)`/.exec(wake.text)?.[1];
+            const emailPath = /email=`([^`]+)`/.exec(wake.text)?.[1];
+            assert.isDefined(tokenPath);
+            assert.isDefined(emailPath);
+            assert.equal(yield* fs.readFileString(tokenPath), "tok_private_999");
+            assert.equal(yield* fs.readFileString(emailPath), "ops@example.com");
+          }),
+        {
+          delivery: "file",
+          fields: [
+            { name: "email", label: "Email" },
+            { name: "token", label: "Token" },
+          ],
+        },
+      );
+
+      // 3. decline wakes the thread, and expiry closes the card cleanly
+      yield* withService(({ service, dispatched, projections }) =>
+        Effect.gen(function* () {
+          assert.deepEqual(
+            yield* service.detach({
+              threadId,
+              turnItemId,
+              runId,
+              nodeId: rootNodeId,
+              label: "Declined secret",
+              reason: "Optional upload.",
+              expiresAt: (yield* Clock.currentTimeMillis) + 10 * 60_000,
+            }),
+            { kind: "detached" },
+          );
+          yield* projections.apply({
+            id: EventId.make("seed:run-completed-decline"),
+            type: "run.updated",
+            threadId,
+            occurredAt: now,
+            payload: {
+              id: runId,
+              threadId,
+              ordinal: 1,
+              providerInstanceId: instanceId,
+              modelSelection,
+              providerThreadId,
+              userMessageId: MessageId.make("message-1"),
+              rootNodeId,
+              activeAttemptId: attemptId,
+              status: "completed",
+              requestedAt: now,
+              startedAt: now,
+              completedAt: now,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          });
+          yield* service.answer({ threadId, turnItemId, answer: { type: "decline" } });
+          const wake = dispatched.find(
+            (
+              command,
+            ): command is Extract<
+              OrchestrationV2ServerCommand,
+              { readonly type: "message.dispatch" }
+            > => command.type === "message.dispatch",
+          );
+          assert.isDefined(wake);
+          assert.include(wake.text, "declined");
+        }),
+      );
+
+      yield* withService(({ service, dispatched }) =>
+        Effect.gen(function* () {
+          assert.deepEqual(
+            yield* service.detach({
+              threadId,
+              turnItemId,
+              runId,
+              nodeId: rootNodeId,
+              label: "Expiring secret",
+              reason: "Should close at deadline.",
+              expiresAt: (yield* Clock.currentTimeMillis) + 5 * 60_000,
+            }),
+            { kind: "detached" },
+          );
+          yield* TestClock.adjust("5 minutes");
+          const closed = dispatched.find(
+            (command) =>
+              command.type === "secret_request.record" && command.secretStatus === "cancelled",
+          );
+          assert.isDefined(closed);
+          const late = yield* service
+            .answer({ threadId, turnItemId, answer: { type: "save", secret: "too_late" } })
+            .pipe(Effect.flip);
+          assert.equal(late.reason, "already_answered");
+        }),
+      );
+
+      // 4. Non-detached card on a completed run (Claude/Codex path) still refuses with agent_stopped
+      yield* withService(
+        ({ service }) =>
+          Effect.gen(function* () {
+            const refused = yield* service
+              .answer({ threadId, turnItemId, answer: { type: "save", secret: "nope" } })
+              .pipe(Effect.flip);
+            assert.equal(refused.reason, "agent_stopped");
+          }),
+        { runStatus: "completed" },
+      );
+
+      // 5. Failed wake dispatch cleans up stored secrets and written owner-only files
+      const failedDir = yield* fs.makeTempDirectoryScoped({ prefix: "secret-wake-fail-" });
+      const path = yield* Path.Path;
+      yield* withService(
+        ({ service, storedValues }) =>
+          Effect.gen(function* () {
+            assert.deepEqual(
+              yield* service.detach({
+                threadId,
+                turnItemId,
+                runId,
+                nodeId: rootNodeId,
+                label: "Failed wake file",
+                reason: "Cleanup test.",
+                delivery: "file",
+                expiresAt: (yield* Clock.currentTimeMillis) + 10 * 60_000,
+              }),
+              { kind: "detached" },
+            );
+            const failed = yield* service
+              .answer({ threadId, turnItemId, answer: { type: "save", secret: "ephemeral_val" } })
+              .pipe(Effect.flip);
+            assert.equal(failed.reason, "record_failed");
+            assert.deepEqual(yield* storedValues, []);
+            const filesDir = path.join(failedDir, "files");
+            const files = (yield* fs.exists(filesDir)) ? yield* fs.readDirectory(filesDir) : [];
+            assert.deepEqual(files, []);
+          }),
+        { delivery: "file", directory: failedDir, failMessageDispatch: true },
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
 );

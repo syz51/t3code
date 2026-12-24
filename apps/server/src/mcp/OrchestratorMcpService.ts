@@ -73,6 +73,7 @@ import {
   orchestratorMcpThreadReadOnly,
   resolveProjectProviderInstanceEnabled,
   liveQuestionRequestIds,
+  SECRET_REQUEST_PENDING_NOTE,
   SECRET_REQUEST_UNSAVED_NOTE,
 } from "@t3tools/contracts";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
@@ -178,6 +179,8 @@ import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 
 const DEFAULT_SECRET_REQUEST_TIMEOUT_MS = 10 * 60 * 1_000;
 const MAX_SECRET_REQUEST_TIMEOUT_MS = 60 * 60 * 1_000;
+// Leave headroom before a short-timeout MCP client aborts the HTTP tool call and drops the reply.
+const SECRET_REQUEST_TOOL_TIMEOUT_MARGIN_MS = 30 * 1_000;
 const TASK_WAKE_EVENTS = [
   { thread: "parent", eventType: "subagent.updated" },
   { thread: "child", eventType: "run.updated" },
@@ -3255,64 +3258,113 @@ const make = Effect.gen(function* () {
         ),
       );
 
-      const answered = yield* Effect.acquireUseRelease(
-        record("pending"),
-        () =>
-          Effect.gen(function* () {
-            while (true) {
-              const projection = yield* threadManagement
-                .getThreadRecords(threadId, ["runs", "turnItems"], {
-                  turnItemTypes: ["secret_request"],
-                  messageRoles: [],
-                })
-                .pipe(
-                  Effect.mapError((error) =>
-                    failure(
-                      "orchestration_error",
-                      `Unable to read the secret request: ${errorMessage(error)}`,
-                    ),
-                  ),
-                );
-              const item = projection.turnItems.find((candidate) => candidate.id === turnItemId);
-              const current = projection.runs.find((candidate) => candidate.id === runId);
-              if (item?.type === "secret_request" && item.secretStatus !== "pending") {
-                if (item.secretStatus !== "cancelled") {
-                  return { kind: "answered" as const, status: item.secretStatus };
-                }
-                return current !== undefined &&
-                  !ThreadManagementService.isTerminalRunStatus(current.status) &&
-                  current.rootNodeId === nodeId
-                  ? { kind: "cancelled_in_run" as const }
-                  : { kind: "cancelled" as const };
-              }
-              if (
-                current === undefined ||
-                ThreadManagementService.isTerminalRunStatus(current.status)
-              ) {
-                yield* record("cancelled");
-                return { kind: "cancelled" as const };
-              }
-              // A steering restart replaced the run's root, so this request belonged to
-              // the superseded attempt: its card can never be answered into that attempt,
-              // and the call must stop blocking the agent's turn.
-              if (current.rootNodeId !== nodeId) {
-                yield* record("cancelled");
-                return { kind: "cancelled" as const };
-              }
-              yield* Effect.sleep(Duration.millis(SECRET_REQUEST_POLL_INTERVAL_MS));
-            }
-          }).pipe(
-            Effect.timeoutOption(
-              Duration.millis(
+      const requestedTimeoutMs = Math.min(
+        input.timeoutMs ?? DEFAULT_SECRET_REQUEST_TIMEOUT_MS,
+        MAX_SECRET_REQUEST_TIMEOUT_MS,
+      );
+      const waitSliceMs =
+        scope.toolCallTimeoutMs === undefined
+          ? undefined
+          : Math.max(
+              1_000,
+              scope.toolCallTimeoutMs -
                 Math.min(
-                  input.timeoutMs ?? DEFAULT_SECRET_REQUEST_TIMEOUT_MS,
-                  MAX_SECRET_REQUEST_TIMEOUT_MS,
+                  SECRET_REQUEST_TOOL_TIMEOUT_MARGIN_MS,
+                  Math.floor(scope.toolCallTimeoutMs / 4),
                 ),
-              ),
-            ),
-          ),
+            );
+
+      const answered = yield* Effect.acquireUseRelease(
+        Effect.gen(function* () {
+          yield* record("pending");
+          const now = yield* Clock.currentTimeMillis;
+          const existingExpiresAt =
+            waitSliceMs === undefined
+              ? Option.none<number>()
+              : yield* secretRequests.reattach({ turnItemId });
+          return {
+            now,
+            expiresAt: Option.getOrElse(existingExpiresAt, () => now + requestedTimeoutMs),
+          };
+        }),
+        ({ now, expiresAt }) =>
+          Effect.gen(function* () {
+            const remainingMs = Math.max(0, expiresAt - now);
+            const canDetach = waitSliceMs !== undefined && remainingMs > waitSliceMs;
+            const waitMs = canDetach ? waitSliceMs : remainingMs;
+            const polled = yield* Effect.gen(function* () {
+              while (true) {
+                const projection = yield* threadManagement
+                  .getThreadRecords(threadId, ["runs", "turnItems"], {
+                    turnItemTypes: ["secret_request"],
+                    messageRoles: [],
+                  })
+                  .pipe(
+                    Effect.mapError((error) =>
+                      failure(
+                        "orchestration_error",
+                        `Unable to read the secret request: ${errorMessage(error)}`,
+                      ),
+                    ),
+                  );
+                const item = projection.turnItems.find((candidate) => candidate.id === turnItemId);
+                const current = projection.runs.find((candidate) => candidate.id === runId);
+                if (item?.type === "secret_request" && item.secretStatus !== "pending") {
+                  if (item.secretStatus !== "cancelled") {
+                    return { kind: "answered" as const, status: item.secretStatus };
+                  }
+                  return current !== undefined &&
+                    !ThreadManagementService.isTerminalRunStatus(current.status) &&
+                    current.rootNodeId === nodeId
+                    ? { kind: "cancelled_in_run" as const }
+                    : { kind: "cancelled" as const };
+                }
+                if (
+                  current === undefined ||
+                  ThreadManagementService.isTerminalRunStatus(current.status)
+                ) {
+                  yield* record("cancelled");
+                  return { kind: "cancelled" as const };
+                }
+                // A steering restart replaced the run's root, so this request belonged to
+                // the superseded attempt: its card can never be answered into that attempt,
+                // and the call must stop blocking the agent's turn.
+                if (current.rootNodeId !== nodeId) {
+                  yield* record("cancelled");
+                  return { kind: "cancelled" as const };
+                }
+                yield* Effect.sleep(Duration.millis(SECRET_REQUEST_POLL_INTERVAL_MS));
+              }
+            }).pipe(Effect.timeoutOption(Duration.millis(waitMs)));
+            if (Option.isSome(polled) || !canDetach) return polled;
+            const detached = yield* secretRequests
+              .detach({
+                threadId,
+                turnItemId,
+                runId,
+                nodeId,
+                label: input.label,
+                reason: input.reason,
+                ...(input.url === undefined ? {} : { url: input.url }),
+                ...(input.placeholder === undefined ? {} : { placeholder: input.placeholder }),
+                ...(delivery === "file" ? { delivery: "file" as const } : {}),
+                ...(input.fields === undefined ? {} : { fields: input.fields }),
+                expiresAt,
+              })
+              .pipe(Effect.mapError((error) => failure("orchestration_error", error.message)));
+            if (detached.kind === "timed_out") return Option.none();
+            if (detached.kind === "cancelled") {
+              yield* record("cancelled");
+            }
+            return Option.some(detached);
+          }),
         (_, exit) => (Exit.isSuccess(exit) && Option.isSome(exit.value) ? Effect.void : closeCard),
       );
+      if (Option.isSome(answered) && answered.value.kind === "detached") {
+        yield* Effect.annotateCurrentSpan({ "secret_request.status": "pending" });
+        yield* Metrics.increment(Metrics.secretRequestsTotal, { status: "pending" });
+        return { status: "pending" as const, note: SECRET_REQUEST_PENDING_NOTE };
+      }
       if (Option.isSome(answered) && answered.value.kind === "cancelled_in_run") {
         // Let fast steers reach the provider before returning cancelled; bounded so adapters
         // whose steer waits on tool return (ACP, Cursor) never stall.

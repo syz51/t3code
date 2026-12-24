@@ -93,6 +93,8 @@ import { AntigravityProviderCapabilities } from "../../provider/acp/AntigravityC
 const isNativeAntigravitySessionId = Schema.is(Schema.String.check(Schema.isUUID(4)));
 
 const ANTIGRAVITY_IDLE_TIMEOUT_MS = 30 * 60_000;
+// agy acp hardcodes a static 3m0s deadline for ACP-injected MCP servers and ignores progress heartbeats.
+const ANTIGRAVITY_MCP_TOOL_TIMEOUT_MS = 3 * 60_000;
 const ANTIGRAVITY_PROVIDER = ProviderDriverKind.make("antigravity");
 // Updates agy sends only once it works on a prompt, unlike session metadata.
 const ANTIGRAVITY_PROMPT_ACTIVITY: ReadonlySet<string> = new Set([
@@ -529,6 +531,7 @@ export function makeAntigravityAcpAdapterFlavor(
     mcpOverHttp: true,
     // Antigravity freezes its toolbox per turn, so optional T3 tools run through `tool_call`.
     deferMcpTools: "proxy",
+    mcpToolCallTimeoutMs: ANTIGRAVITY_MCP_TOOL_TIMEOUT_MS,
     sessionCarriesPullRequestLinking: antigravityAppendsSystemPrompt,
     ...(profileStartupGate === undefined ? {} : { withRuntimeStartup: withProfileStartupGate }),
     makeRuntime,

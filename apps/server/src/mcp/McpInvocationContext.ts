@@ -184,6 +184,8 @@ export interface McpInvocationScope {
   readonly forge?: boolean;
   /** Set from `t3-tool-exposure` when an ACP client defers optional T3 MCP tools. */
   readonly toolExposure?: McpToolExposureMode | undefined;
+  /** Set from `t3-mcp-tool-timeout-ms` when a thread's provider enforces a shorter MCP tool deadline. */
+  readonly toolCallTimeoutMs?: number | undefined;
 }
 
 /**

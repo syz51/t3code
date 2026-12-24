@@ -2524,3 +2524,118 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+it.effect("forwards t3-mcp-tool-timeout-ms into McpInvocationContext for thread callers only", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const observed: Array<number | undefined> = [];
+      const probeTool = Tool.make("schedule_task", {
+        description: "Probe tool",
+        parameters: Schema.Struct({ flag: Schema.optional(Schema.Boolean) }),
+        success: Schema.Struct({ ok: Schema.Boolean }),
+        failure: OrchestratorMcpFailure,
+        failureMode: "return",
+        dependencies: [McpInvocationContext.McpInvocationContext],
+      });
+      const probeToolkit = Toolkit.make(probeTool);
+      const probeHandlers = McpToolAccess.toLayer(probeToolkit, {
+        schedule_task: McpToolAccess.reads(() =>
+          Effect.gen(function* () {
+            const scope = yield* McpInvocationContext.McpInvocationContext;
+            observed.push(scope.toolCallTimeoutMs);
+            return { ok: true };
+          }),
+        ),
+      });
+      const registryContext = yield* Layer.build(layerSessionRegistry);
+      const registry = Context.get(registryContext, McpSessionRegistry.McpSessionRegistry);
+      const issued = yield* registry.issue({
+        threadId: ThreadId.make("thread-timeout-header"),
+        providerInstanceId: ProviderInstanceId.make("antigravity"),
+      });
+      const token = issued.config.authorizationHeader.slice("Bearer ".length);
+      const outsideScope: McpInvocationContext.McpInvocationScope = {
+        environmentId: EnvironmentId.make("env-outside-timeout"),
+        requestNamespace: "outside-timeout-session",
+        thread: undefined,
+        client: {
+          sessionId: "outside-timeout-session",
+          label: "External MCP client",
+          access: "full-access",
+        },
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 1,
+      };
+      const serverLayer = McpHttpServer.layerMcpTransport(
+        Layer.mergeAll(
+          McpHttpServer.toolkitRegistration(probeToolkit, probeHandlers),
+          McpHttpServer.layerToolSearch,
+        ),
+      ).pipe(
+        Layer.provide(layerLiveThreadShell),
+        Layer.provide(makeLayerMcpSupport("t3-mcp-timeout-header-test-")),
+        Layer.provide(Layer.succeedContext(registryContext)),
+        Layer.provide(
+          Layer.succeed(McpHttpServer.McpClientAuthenticator)({
+            authenticate: (request) =>
+              Effect.succeed(
+                request.headers.authorization === "Bearer outside-token" ? outsideScope : undefined,
+              ),
+          }),
+        ),
+      );
+      yield* HttpRouter.serve(serverLayer, { disableListenLog: true, disableLogger: true }).pipe(
+        Layer.build,
+      );
+      const httpClient = yield* HttpClient.HttpClient;
+      const callWithHeader = (
+        authToken: string,
+        methodParams: { readonly name: string; readonly arguments: object },
+        timeoutHeader?: string,
+      ) =>
+        Effect.gen(function* () {
+          const headers = {
+            accept: "application/json, text/event-stream",
+            authorization: `Bearer ${authToken}`,
+            ...(authToken === token ? { "t3-tool-exposure": "deferred-proxy" } : {}),
+            ...(timeoutHeader === undefined ? {} : { "t3-mcp-tool-timeout-ms": timeoutHeader }),
+          };
+          const init = yield* httpClient.post("/mcp", {
+            headers,
+            body: HttpBody.text(
+              `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1.0.0"}}}`,
+              "application/json",
+            ),
+          });
+          yield* httpClient.post("/mcp", {
+            headers: {
+              ...headers,
+              "mcp-session-id": init.headers["mcp-session-id"]!,
+              "mcp-protocol-version": "2025-06-18",
+            },
+            body: HttpBody.text(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 2,
+                method: "tools/call",
+                params: methodParams,
+              }),
+              "application/json",
+            ),
+          });
+        });
+
+      const proxiedCall = {
+        name: "tool_call",
+        arguments: { name: "schedule_task", arguments: {} },
+      };
+      const directCall = { name: "schedule_task", arguments: {} };
+      yield* callWithHeader(token, proxiedCall, "180000");
+      yield* callWithHeader(token, proxiedCall, "0");
+      yield* callWithHeader(token, proxiedCall, "invalid");
+      yield* callWithHeader(token, proxiedCall, undefined);
+      yield* callWithHeader("outside-token", directCall, "180000");
+      expect(observed).toEqual([180_000, undefined, undefined, undefined, undefined]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);

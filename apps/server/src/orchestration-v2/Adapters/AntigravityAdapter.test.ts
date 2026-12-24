@@ -1728,6 +1728,9 @@ describe("AntigravityAdapter html_render pages", () => {
         stdioEnv.some((e) => e.name === "T3_ACP_MCP_TOOL_EXPOSURE" && e.value === "deferred-proxy"),
       );
       assert.isTrue(
+        stdioEnv.some((e) => e.name === "T3_ACP_MCP_TOOL_TIMEOUT_MS" && e.value === "180000"),
+      );
+      assert.isTrue(
         httpHeaders.some(
           (e) =>
             typeof e === "object" &&
@@ -1736,6 +1739,17 @@ describe("AntigravityAdapter html_render pages", () => {
             e.name === "t3-tool-exposure" &&
             "value" in e &&
             e.value === "deferred-proxy",
+        ),
+      );
+      assert.isTrue(
+        httpHeaders.some(
+          (e) =>
+            typeof e === "object" &&
+            e !== null &&
+            "name" in e &&
+            e.name === "t3-mcp-tool-timeout-ms" &&
+            "value" in e &&
+            e.value === "180000",
         ),
       );
     }).pipe(Effect.provide(layerSession)),
@@ -3576,6 +3590,7 @@ describe("AntigravityAdapter session system prompt", () => {
             headers: [
               { name: "Authorization", value: authorization },
               { name: "t3-tool-exposure", value: "deferred-proxy" },
+              { name: "t3-mcp-tool-timeout-ms", value: "180000" },
             ],
           },
         ];

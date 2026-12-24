@@ -531,6 +531,8 @@ export interface AcpAdapterFlavor {
    * `"proxy"` keeps a fixed core set plus `tool_search` and `tool_call` for agents that freeze tools per turn.
    */
   readonly deferMcpTools?: boolean | "proxy";
+  /** Hard MCP tool-call deadline enforced by the ACP agent when shorter than T3's long waits. */
+  readonly mcpToolCallTimeoutMs?: number;
   readonly normalizeSessionUpdate?: (
     notification: EffectAcpSchema.SessionNotification,
   ) => EffectAcpSchema.SessionNotification;
@@ -1222,6 +1224,7 @@ interface AcpMcpContext {
   readonly authorization?: string;
   /** Only proxy mode reaches the stdio and MCP-over-ACP bridges; Copilot lists every tool there. */
   readonly bridgeToolExposure?: McpProviderSession.McpToolExposureMode;
+  readonly mcpToolCallTimeoutMs?: number;
 }
 
 function mcpToolExposureMode(
@@ -1324,6 +1327,7 @@ export function acpMcpContext(
   deferMcpTools: boolean | "proxy" | undefined,
   callLauncher: string | undefined,
   resolveCommand: (server: string, command: string) => string = (_server, command) => command,
+  mcpToolCallTimeoutMs?: number,
 ): AcpMcpContext {
   if (session === undefined) {
     return { servers: [], acpServers: [], httpServers: [] };
@@ -1371,6 +1375,9 @@ export function acpMcpContext(
           ...(bridgeToolExposure === undefined
             ? []
             : [{ name: "T3_ACP_MCP_TOOL_EXPOSURE", value: bridgeToolExposure }]),
+          ...(mcpToolCallTimeoutMs === undefined
+            ? []
+            : [{ name: "T3_ACP_MCP_TOOL_TIMEOUT_MS", value: String(mcpToolCallTimeoutMs) }]),
         ],
       },
       ...bridgedUserServers,
@@ -1388,6 +1395,14 @@ export function acpMcpContext(
                 ...(exposure === undefined
                   ? []
                   : [{ name: McpProviderSession.MCP_TOOL_EXPOSURE_HEADER, value: exposure }]),
+                ...(mcpToolCallTimeoutMs === undefined
+                  ? []
+                  : [
+                      {
+                        name: McpProviderSession.MCP_TOOL_TIMEOUT_MS_HEADER,
+                        value: String(mcpToolCallTimeoutMs),
+                      },
+                    ]),
               ],
             },
             ...userServers,
@@ -1396,6 +1411,7 @@ export function acpMcpContext(
     endpoint: session.endpoint,
     authorization: session.authorizationHeader,
     ...(bridgeToolExposure === undefined ? {} : { bridgeToolExposure }),
+    ...(mcpToolCallTimeoutMs === undefined ? {} : { mcpToolCallTimeoutMs }),
     processEnvironment: acpMcpProcessEnvironment(session, self, callLauncher),
   };
 }
@@ -2877,6 +2893,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             flavor.deferMcpTools,
             callLauncher,
             (server, command) => commands.get(server) ?? command,
+            flavor.mcpToolCallTimeoutMs,
           );
         });
   const driver = flavor.driver;
@@ -10635,6 +10652,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             endpoint: mcpContext.endpoint,
             authorization: mcpContext.authorization,
             toolExposure: mcpContext.bridgeToolExposure,
+            toolCallTimeoutMs: mcpContext.mcpToolCallTimeoutMs,
             allocateConnectionId: random.uuidV4(),
           });
           yield* Scope.addFinalizer(scope, mcpBridge.dispose);
