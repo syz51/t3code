@@ -207,12 +207,21 @@ describe("T3 orchestration instructions", () => {
     } as const;
 
     const defaultPrompt = t3AcpPromptWithInstructions({ prompt: "Inspect the repo.", state });
+    const defaultProxyPrompt = t3AcpPromptWithInstructions({
+      prompt: "Inspect the repo.",
+      state: { ...state, toolExposure: "deferred-proxy" },
+    });
     const antigravityPrompt = t3AcpPromptWithInstructions({
       prompt: "Inspect the repo.",
-      state,
+      state: { ...state, toolExposure: "deferred-proxy" },
       orchestrationInstructions: T3_CODE_ANTIGRAVITY_ORCHESTRATION_INSTRUCTIONS,
     });
 
+    assert.include(antigravityPrompt, "`mcp_t3-code_`");
+    assert.include(antigravityPrompt, "`mcp_t3-code_delegate_task`");
+    assert.include(antigravityPrompt, "`mcp_t3-code_tool_search`");
+    assert.include(antigravityPrompt, "`mcp_t3-code_tool_call`");
+    assert.include(antigravityPrompt, "pass the unprefixed name in `mcp_t3-code_tool_call`");
     assert.include(antigravityPrompt, "`invoke_subagent`");
     assert.include(antigravityPrompt, "asynchronously in the background");
     assert.include(antigravityPrompt, '`isolation:"worktree"`');
@@ -225,7 +234,10 @@ describe("T3 orchestration instructions", () => {
     assert.include(defaultPrompt, "`run_in_background:false`");
     assert.include(defaultPrompt, "never a background `Agent`");
     assert.notInclude(defaultPrompt, "`invoke_subagent`");
+    assert.notInclude(defaultPrompt, "`mcp_t3-code_`");
+    assert.notInclude(defaultProxyPrompt, "`mcp_t3-code_`");
     assert.notInclude(T3_CODE_ORCHESTRATION_SECTIONS.join("\n\n"), "`invoke_subagent`");
+    assert.notInclude(T3_CODE_ORCHESTRATION_SECTIONS.join("\n\n"), "`mcp_t3-code_`");
     assert.equal(
       T3_CODE_ORCHESTRATION_INSTRUCTIONS,
       `\n\n${T3_CODE_ORCHESTRATION_SECTIONS.join("\n\n")}\n`,
