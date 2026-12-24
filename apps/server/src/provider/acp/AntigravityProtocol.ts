@@ -67,20 +67,42 @@ const decodeSingleAnswer = Schema.decodeUnknownOption(
 const decodeToolCallContent = Schema.decodeUnknownOption(AcpWireSchema.ToolCallContent);
 
 // agy keeps its own `schedule` call in progress until the wake fires, then replies by itself.
-const ANTIGRAVITY_SCHEDULE_TITLES = new Set(["Run schedule", "Running schedule"]);
+const ANTIGRAVITY_SCHEDULE_TITLES = new Set(["Run schedule", "Running schedule", "Run schedule?"]);
+
+function isAntigravityScheduleToolCall(toolCall: AcpToolCallState): boolean {
+  if (toolCall.title === undefined || !ANTIGRAVITY_SCHEDULE_TITLES.has(toolCall.title.trim())) {
+    return false;
+  }
+  if (toolCall.kind !== undefined && toolCall.kind !== "other") return false;
+  const meta = readToolMeta(toolCall);
+  if (Predicate.isObject(meta) && meta.is_mcp_tool_call === true) return false;
+  const input = toolCall.data.rawInput;
+  return !(Predicate.isObject(input) && input.IsDaemon === true);
+}
+
+export function antigravityOutlivingToolDescription(
+  toolCall: AcpToolCallState,
+): string | undefined {
+  if (!isAntigravityScheduleToolCall(toolCall)) return undefined;
+  const input = toolCall.data.rawInput;
+  if (Predicate.isObject(input) && typeof input.CronExpression === "string") {
+    const cron = input.CronExpression.trim();
+    if (cron.length > 0) return `Scheduled job (${cron})`;
+  }
+  return "Scheduled wakeup";
+}
 
 /**
  * The agent goes on running a command or a scheduled wake after its prompt ends, and replies by
  * itself when it finishes. A daemon may never finish.
  */
 export function antigravityToolOutlivesPrompt(toolCall: AcpToolCallState): boolean {
-  if (toolCall.title !== undefined && ANTIGRAVITY_SCHEDULE_TITLES.has(toolCall.title)) return true;
+  if (isAntigravityScheduleToolCall(toolCall)) return true;
   return antigravityCommandOutlivesPrompt(toolCall);
 }
 
 /** A non-daemon command the agent awaits; unlike a schedule, it reports progress while it runs. */
 export function antigravityCommandOutlivesPrompt(toolCall: AcpToolCallState): boolean {
-  if (toolCall.title !== undefined && ANTIGRAVITY_SCHEDULE_TITLES.has(toolCall.title)) return false;
   const input = toolCall.data.rawInput;
   return toolCall.kind === "execute" && !(Predicate.isObject(input) && input.IsDaemon === true);
 }
