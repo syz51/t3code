@@ -1,3 +1,5 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- test fixture runs a local mock language server over HTTP
+import * as NodeHttp from "node:http";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ChildProcessSpawner } from "effect/process";
@@ -5,6 +7,7 @@ import { describe, expect, it } from "@effect/vitest";
 import { ANTIGRAVITY_DEFAULT_MODEL, type ChatAttachment } from "@t3tools/contracts";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -26,6 +29,7 @@ import {
   buildAntigravityPrompt,
   makeAntigravityAcpRuntime,
   readAntigravityProfileMcpNames,
+  waitForAntigravityProfileMcpServers,
 } from "./AntigravityAcpSupport.ts";
 
 const modelConfig = {
@@ -707,14 +711,21 @@ describe("readAntigravityProfileMcpNames", () => {
             command: process.execPath,
             args: [mockAgentPath],
             cwd: logs,
-            env: { T3_ACP_ANTIGRAVITY: "1", T3_ACP_REQUEST_LOG_PATH: requestLog },
+            env: {
+              T3_ACP_ANTIGRAVITY: "1",
+              T3_ACP_SESSION_LIFECYCLE: "1",
+              T3_ACP_REQUEST_LOG_PATH: requestLog,
+            },
           },
           mcpServers: [t3, echoes, other],
-          profileMcpNames: ["echoes"],
+          // Even if the profile's config mentions t3-code, never drop T3's session server.
+          profileMcpNames: ["t3-code", "echoes"],
         });
-        yield* runtime.start();
+        const started = yield* runtime.start();
         yield* runtime.newSession({ mcpServers: [t3, echoes, other] });
-        const sessionNews = (yield* fs.readFileString(requestLog))
+        yield* runtime.resumeSession(started.sessionId, { mcpServers: [t3, echoes, other] });
+        yield* runtime.forkSession(started.sessionId, { mcpServers: [t3, echoes, other] });
+        const activations = (yield* fs.readFileString(requestLog))
           .trim()
           .split("\n")
           .map(
@@ -724,13 +735,125 @@ describe("readAntigravityProfileMcpNames", () => {
                 params?: { mcpServers?: ReadonlyArray<{ name: string }> };
               },
           )
-          .filter((request) => request.method === "session/new")
-          .map((request) => request.params?.mcpServers?.map((server) => server.name));
-        expect(sessionNews).toEqual([
-          ["t3-code", "other"],
-          ["t3-code", "other"],
+          .filter(
+            (request) =>
+              request.method === "session/new" ||
+              request.method === "session/resume" ||
+              request.method === "session/fork",
+          )
+          .map((request) => ({
+            method: request.method,
+            servers: request.params?.mcpServers?.map((server) => server.name),
+          }));
+        expect(activations).toEqual([
+          { method: "session/new", servers: ["t3-code", "other"] },
+          { method: "session/new", servers: ["t3-code", "other"] },
+          { method: "session/resume", servers: ["t3-code", "other"] },
+          { method: "session/fork", servers: ["t3-code", "other"] },
         ]);
       }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.live(
+    "authenticates GetMcpServerStates with daemon/cli_<port>.json csrfToken and retries 401 and PENDING",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ag-csrf-mcp-" });
+        yield* fs.makeDirectory(path.join(profile, "config"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(profile, "config", "mcp_config.json"),
+          JSON.stringify({ mcpServers: { board: { command: "board" } } }),
+        );
+        const sawUnauth = Promise.withResolvers<void>();
+        const sawStaleAuth = Promise.withResolvers<void>();
+        const sawPendingAuth = Promise.withResolvers<void>();
+        const staleToken = "stale-csrf-token";
+        const expectedToken = "csrf-secret-123";
+        const seenTokens: Array<string | undefined> = [];
+        let authenticatedPolls = 0;
+        let ready = false;
+        const server = yield* Effect.acquireRelease(
+          Effect.promise(
+            () =>
+              new Promise<NodeHttp.Server>((resolve) => {
+                const srv = NodeHttp.createServer((request, response) => {
+                  const token = request.headers["x-codeium-csrf-token"];
+                  const tokenValue = Array.isArray(token) ? token[0] : token;
+                  seenTokens.push(tokenValue);
+                  response.setHeader("Content-Type", "application/json");
+                  if (tokenValue !== expectedToken) {
+                    response.statusCode = 401;
+                    response.end(JSON.stringify({ code: "unauthenticated" }));
+                    if (tokenValue === staleToken) sawStaleAuth.resolve();
+                    else sawUnauth.resolve();
+                    return;
+                  }
+                  authenticatedPolls += 1;
+                  response.end(
+                    JSON.stringify({
+                      states: [
+                        {
+                          spec: { serverName: "board" },
+                          status: ready ? "MCP_SERVER_STATUS_READY" : "MCP_SERVER_STATUS_PENDING",
+                        },
+                      ],
+                    }),
+                  );
+                  if (!ready) sawPendingAuth.resolve();
+                });
+                srv.listen(0, "127.0.0.1", () => resolve(srv));
+              }),
+          ),
+          (srv) =>
+            Effect.sync(() => {
+              srv.close();
+              srv.closeAllConnections();
+            }),
+        );
+        const address = server.address();
+        if (!address || typeof address === "string") throw new Error("Expected an HTTP listener");
+
+        const logFile = path.join(profile, "antigravity-acp", "log", "acp.log");
+        yield* fs.makeDirectory(path.dirname(logFile), { recursive: true });
+        yield* fs.writeFileString(
+          logFile,
+          `I1224 12:00:00.000000 37 server.go:1863] Language server listening on random port at ${address.port} for HTTP\n`,
+        );
+
+        const waitFiber = yield* Effect.forkChild(
+          waitForAntigravityProfileMcpServers(profile, logFile),
+          { startImmediately: true },
+        );
+
+        // First poll arrives before daemon/cli_<port>.json exists and gets 401; must retry, not settle.
+        yield* Effect.promise(() => sawUnauth.promise);
+        const daemonDir = path.join(profile, "antigravity-acp", "daemon");
+        yield* fs.makeDirectory(daemonDir, { recursive: true });
+        const discoveryFile = path.join(daemonDir, `cli_${address.port}.json`);
+        yield* fs.writeFileString(
+          discoveryFile,
+          JSON.stringify({ httpPort: address.port, csrfToken: staleToken }),
+        );
+
+        // A stale discovery file from an earlier process on the same port also retries on 401.
+        yield* Effect.promise(() => sawStaleAuth.promise);
+        yield* fs.writeFileString(
+          discoveryFile,
+          JSON.stringify({ httpPort: address.port, csrfToken: expectedToken }),
+        );
+
+        // Authenticated poll sees PENDING and keeps waiting until a later poll observes READY.
+        yield* Effect.promise(() => sawPendingAuth.promise);
+        expect(waitFiber.pollUnsafe()).toBeUndefined();
+        ready = true;
+        expect(yield* Fiber.join(waitFiber)).toBe(true);
+        expect(seenTokens[0]).toBeUndefined();
+        expect(seenTokens).toContain(staleToken);
+        expect(seenTokens).toContain(expectedToken);
+        expect(authenticatedPolls).toBeGreaterThanOrEqual(2);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect("polls profile MCP early before settling to 250ms", () =>

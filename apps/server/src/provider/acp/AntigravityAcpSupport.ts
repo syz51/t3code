@@ -139,6 +139,8 @@ export const antigravityAuthMethodId = (
     ? "oauth-personal"
     : authMethod;
 
+const T3_CODE_MCP_SERVER_NAME = "t3-code";
+
 export const makeAntigravityAcpRuntime = Effect.fn("makeAntigravityAcpRuntime")(function* (
   input: AntigravityAcpRuntimeInput,
 ): Effect.fn.Return<
@@ -146,7 +148,10 @@ export const makeAntigravityAcpRuntime = Effect.fn("makeAntigravityAcpRuntime")(
   EffectAcpErrors.AcpError,
   SecureRandom.SecureRandom | Scope.Scope
 > {
-  const profileMcpNames = new Set(input.profileMcpNames);
+  // Never filter T3's own per-session MCP server even if a hand-edited profile config defines one.
+  const profileMcpNames = new Set(
+    input.profileMcpNames?.filter((name) => name !== T3_CODE_MCP_SERVER_NAME),
+  );
   const withoutProfileMcp = <Options extends AcpSessionRuntime.AcpSessionActivationOptions>(
     options: Options,
   ): Options => {
@@ -723,6 +728,13 @@ const AntigravityMcpStates = Schema.Struct({
   ),
 });
 
+const AntigravityDaemonDiscovery = Schema.fromJsonString(
+  Schema.Struct({
+    csrfToken: Schema.optional(Schema.String),
+  }),
+);
+const decodeAntigravityDaemonDiscovery = Schema.decodeUnknownOption(AntigravityDaemonDiscovery);
+
 const terminalProfileMcpStatuses = new Set([
   "MCP_SERVER_STATUS_READY",
   "MCP_SERVER_STATUS_ERROR",
@@ -790,25 +802,50 @@ export const waitForAntigravityProfileMcpServers = Effect.fn("waitForAntigravity
       );
     if (port === undefined) return false;
 
-    const settled = HttpClient.post(
-      `http://127.0.0.1:${port}/exa.language_server_pb.LanguageServerService/GetMcpServerStates`,
-      {
-        headers: { "Connect-Protocol-Version": "1" },
-        body: HttpBody.text("{}", "application/json"),
-      },
-    ).pipe(
-      Effect.flatMap(HttpClientResponse.filterStatusOk),
-      Effect.flatMap(HttpClientResponse.schemaBodyJson(AntigravityMcpStates)),
-      Effect.map(({ states = [] }) => {
-        const complete = new Set(
-          states
-            .filter(({ status }) => terminalProfileMcpStatuses.has(status))
-            .map(({ spec }) => spec.serverName),
-        );
-        return names.every((name) => complete.has(name));
-      }),
-      Effect.orElseSucceed(() => true),
+    const path = yield* Path.Path;
+    const discoveryPath = path.join(
+      profileDirectory,
+      "antigravity-acp",
+      "daemon",
+      `cli_${port}.json`,
     );
+    const readCsrfToken = fs.readFileString(discoveryPath).pipe(
+      Effect.map((contents) => {
+        const token = Option.getOrUndefined(
+          decodeAntigravityDaemonDiscovery(contents),
+        )?.csrfToken?.trim();
+        return token ? token : undefined;
+      }),
+      Effect.orElseSucceed(() => undefined),
+    );
+
+    const settled = Effect.gen(function* () {
+      const csrfToken = yield* readCsrfToken;
+      const response = yield* HttpClient.post(
+        `http://127.0.0.1:${port}/exa.language_server_pb.LanguageServerService/GetMcpServerStates`,
+        {
+          headers: {
+            "Connect-Protocol-Version": "1",
+            ...(csrfToken === undefined ? {} : { "x-codeium-csrf-token": csrfToken }),
+          },
+          body: HttpBody.text("{}", "application/json"),
+        },
+      );
+      // agy 1.6+ requires x-codeium-csrf-token from daemon/cli_<port>.json; retry 401 while the
+      // discovery file is still being written or refreshed after reusing an ephemeral port.
+      if (response.status === 401) {
+        yield* response.text.pipe(Effect.ignore);
+        return false;
+      }
+      const ok = yield* HttpClientResponse.filterStatusOk(response);
+      const { states = [] } = yield* HttpClientResponse.schemaBodyJson(AntigravityMcpStates)(ok);
+      const complete = new Set(
+        states
+          .filter(({ status }) => terminalProfileMcpStatuses.has(status))
+          .map(({ spec }) => spec.serverName),
+      );
+      return names.every((name) => complete.has(name));
+    }).pipe(Effect.orElseSucceed(() => true));
     yield* settled.pipe(
       Effect.repeat({ schedule: antigravityProfileMcpPollSchedule, while: (ready) => !ready }),
       Effect.timeoutOption("10 seconds"),
