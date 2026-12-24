@@ -5567,4 +5567,290 @@ describe("AcpAdapter", () => {
       );
     }).pipe(Effect.provide(layerTest)),
   );
+
+  it.effect(
+    "skips duplicate <t3_code_instructions> across server restarts, reinjects on instruction updates, compaction, failure, or rollback",
+    () =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("acp-restart-dedupe");
+        const threadId = ThreadId.make("thread-acp-restart-dedupe");
+        yield* setMcpSession({
+          id: "restart-dedupe",
+          threadId,
+          instanceId,
+          capabilities: new Set(["preview"]),
+        });
+
+        const openSession = (opts: {
+          readonly orchestrationInstructions: string;
+          readonly resumeSessionId?: string;
+          readonly stopReason?: "end_turn" | "error";
+          readonly compactDuringPrompt?: string;
+        }) =>
+          openAcpHarness({
+            instanceId,
+            threadId,
+            ensureThread: opts.resumeSessionId === undefined,
+            ...(opts.resumeSessionId === undefined
+              ? {}
+              : { initialNativeThreadId: opts.resumeSessionId }),
+            flavor: {
+              preferResumeSession: true,
+              supportsCompaction: true,
+              orchestrationInstructions: opts.orchestrationInstructions,
+            },
+            runtime: {
+              sessionId: SESSION_ID,
+              initializeResult: acpInit({
+                agentCapabilities: {
+                  loadSession: true,
+                  sessionCapabilities: { resume: {} },
+                },
+              }),
+              onPrompt: Effect.fn("restartDedupe.onPrompt")(function* (_p, _o, ctrl) {
+                if (opts.compactDuringPrompt !== undefined) {
+                  yield* ctrl.emitSessionUpdate(u.compact(opts.compactDuringPrompt, "completed"));
+                }
+                return { stopReason: opts.stopReason ?? "end_turn" };
+              }),
+              onResumeSession: (id) => Effect.succeed(acpStartResult(id)),
+            },
+          });
+
+        const latestThread = (
+          acp: Effect.Success<ReturnType<typeof openSession>>,
+          fallback: OrchestrationV2ProviderThread,
+        ) => acp.eventsOf("provider_thread.updated").at(-1)?.providerThread ?? fallback;
+
+        // 1. Initial server process delivers v1 instructions and persists their digest.
+        const firstRun = yield* openSession({ orchestrationInstructions: "Instructions v1." });
+        yield* firstRun.thread.turn("First turn.");
+        const firstPrompt = promptText(firstRun.controller().prompts().at(-1));
+        assert.include(firstPrompt, "<t3_code_instructions>");
+        assert.include(firstPrompt, "Instructions v1.");
+        const afterFirst = latestThread(firstRun, firstRun.thread.currentProviderThread());
+        const v1Digest = afterFirst.nativeMetadata?.acpDeliveredInstructionsDigest;
+        assert.isString(v1Digest);
+
+        // 2. Server restart with identical instructions skips re-injecting <t3_code_instructions>.
+        const afterRestartSame = yield* openSession({
+          orchestrationInstructions: "Instructions v1.",
+          resumeSessionId: SESSION_ID,
+        });
+        const resumed1 = yield* afterRestartSame.harness.session.resumeThread({
+          providerThread: afterFirst,
+          modelSelection: afterRestartSame.modelSelection,
+          runtimePolicy: afterRestartSame.runtimePolicy,
+        });
+        const turn2Input = yield* afterRestartSame.turnInputFor(resumed1, "After restart.", 2);
+        yield* afterRestartSame.harness.session.startTurn(turn2Input);
+        assert.equal(
+          (yield* afterRestartSame.harness.awaitTerminal(turn2Input)).status,
+          "completed",
+        );
+        const secondPrompt = promptText(afterRestartSame.controller().prompts().at(-1));
+        assert.notInclude(secondPrompt, "<t3_code_instructions>");
+        assert.include(secondPrompt, "After restart.");
+        const afterSecond = latestThread(afterRestartSame, resumed1);
+        assert.equal(afterSecond.nativeMetadata?.acpDeliveredInstructionsDigest, v1Digest);
+
+        // 3. Server restart with updated instructions text reinjects cleanly and updates the digest.
+        const afterRestartUpdated = yield* openSession({
+          orchestrationInstructions: "Instructions v2.",
+          resumeSessionId: SESSION_ID,
+        });
+        const resumed2 = yield* afterRestartUpdated.harness.session.resumeThread({
+          providerThread: afterSecond,
+          modelSelection: afterRestartUpdated.modelSelection,
+          runtimePolicy: afterRestartUpdated.runtimePolicy,
+        });
+        const turn3Input = yield* afterRestartUpdated.turnInputFor(resumed2, "After upgrade.", 3);
+        yield* afterRestartUpdated.harness.session.startTurn(turn3Input);
+        assert.equal(
+          (yield* afterRestartUpdated.harness.awaitTerminal(turn3Input)).status,
+          "completed",
+        );
+        const thirdPrompt = promptText(afterRestartUpdated.controller().prompts().at(-1));
+        assert.include(thirdPrompt, "<t3_code_instructions>");
+        assert.include(thirdPrompt, "Instructions v2.");
+        const afterThird = latestThread(afterRestartUpdated, resumed2);
+        const v2Digest = afterThird.nativeMetadata?.acpDeliveredInstructionsDigest;
+        assert.isString(v2Digest);
+        assert.notEqual(v2Digest, v1Digest);
+
+        // 4. Another server restart with v2 skips re-injecting v2, and idle compaction clears the persisted digest.
+        const afterUpgradeRestart = yield* openSession({
+          orchestrationInstructions: "Instructions v2.",
+          resumeSessionId: SESSION_ID,
+        });
+        const resumed3 = yield* afterUpgradeRestart.harness.session.resumeThread({
+          providerThread: afterThird,
+          modelSelection: afterUpgradeRestart.modelSelection,
+          runtimePolicy: afterUpgradeRestart.runtimePolicy,
+        });
+        const turn4Input = yield* afterUpgradeRestart.turnInputFor(resumed3, "Steady v2.", 4);
+        yield* afterUpgradeRestart.harness.session.startTurn(turn4Input);
+        assert.equal(
+          (yield* afterUpgradeRestart.harness.awaitTerminal(turn4Input)).status,
+          "completed",
+        );
+        assert.notInclude(
+          promptText(afterUpgradeRestart.controller().prompts().at(-1)),
+          "<t3_code_instructions>",
+        );
+
+        yield* afterUpgradeRestart
+          .controller()
+          .emitSessionUpdate(u.compact("compact-before-restart", "completed"));
+        const clearedAfterCompact = yield* afterUpgradeRestart.harness.awaitEventOf(
+          "provider_thread.updated",
+          (e) => e.providerThread.nativeMetadata?.acpDeliveredInstructionsDigest === null,
+        );
+
+        // 5. Server restart after idle compaction reinjects instructions.
+        const afterCompactRestart = yield* openSession({
+          orchestrationInstructions: "Instructions v2.",
+          resumeSessionId: SESSION_ID,
+        });
+        const resumed4 = yield* afterCompactRestart.harness.session.resumeThread({
+          providerThread: clearedAfterCompact.providerThread,
+          modelSelection: afterCompactRestart.modelSelection,
+          runtimePolicy: afterCompactRestart.runtimePolicy,
+        });
+        const turn5Input = yield* afterCompactRestart.turnInputFor(
+          resumed4,
+          "After compact restart.",
+          5,
+        );
+        yield* afterCompactRestart.harness.session.startTurn(turn5Input);
+        assert.equal(
+          (yield* afterCompactRestart.harness.awaitTerminal(turn5Input)).status,
+          "completed",
+        );
+        assert.include(
+          promptText(afterCompactRestart.controller().prompts().at(-1)),
+          "<t3_code_instructions>",
+        );
+        const afterFifth = latestThread(afterCompactRestart, resumed4);
+        assert.equal(afterFifth.nativeMetadata?.acpDeliveredInstructionsDigest, v2Digest);
+
+        // 6. Mid-turn compaction prevents committing the pre-compaction digest across restart.
+        const midTurnCompactSession = yield* openSession({
+          orchestrationInstructions: "Instructions v2-mid.",
+          resumeSessionId: SESSION_ID,
+          compactDuringPrompt: "compact-mid-turn",
+        });
+        const resumedMidCompact = yield* midTurnCompactSession.harness.session.resumeThread({
+          providerThread: afterFifth,
+          modelSelection: midTurnCompactSession.modelSelection,
+          runtimePolicy: midTurnCompactSession.runtimePolicy,
+        });
+        const turnMidInput = yield* midTurnCompactSession.turnInputFor(
+          resumedMidCompact,
+          "Compact mid-turn.",
+          6,
+        );
+        yield* midTurnCompactSession.harness.session.startTurn(turnMidInput);
+        assert.equal(
+          (yield* midTurnCompactSession.harness.awaitTerminal(turnMidInput)).status,
+          "completed",
+        );
+        const afterMidCompact = latestThread(midTurnCompactSession, resumedMidCompact);
+        assert.isNull(afterMidCompact.nativeMetadata?.acpDeliveredInstructionsDigest);
+
+        // 7. A failed turn carrying changed instructions clears the stale digest so a restart reinjects.
+        const afterFailedUpgrade = yield* openSession({
+          orchestrationInstructions: "Instructions v3.",
+          resumeSessionId: SESSION_ID,
+          stopReason: "error",
+        });
+        const resumed5 = yield* afterFailedUpgrade.harness.session.resumeThread({
+          providerThread: afterFifth,
+          modelSelection: afterFailedUpgrade.modelSelection,
+          runtimePolicy: afterFailedUpgrade.runtimePolicy,
+        });
+        const turn6Input = yield* afterFailedUpgrade.turnInputFor(resumed5, "Failed v3.", 7);
+        yield* afterFailedUpgrade.harness.session.startTurn(turn6Input);
+        assert.equal(
+          (yield* afterFailedUpgrade.harness.awaitTerminal(turn6Input)).status,
+          "failed",
+        );
+        const afterSixth = latestThread(afterFailedUpgrade, resumed5);
+        assert.isNull(afterSixth.nativeMetadata?.acpDeliveredInstructionsDigest);
+
+        const afterFailedRestart = yield* openSession({
+          orchestrationInstructions: "Instructions v2.",
+          resumeSessionId: SESSION_ID,
+        });
+        const resumedAfterFailed = yield* afterFailedRestart.harness.session.resumeThread({
+          providerThread: afterSixth,
+          modelSelection: afterFailedRestart.modelSelection,
+          runtimePolicy: afterFailedRestart.runtimePolicy,
+        });
+        const turn7Input = yield* afterFailedRestart.turnInputFor(
+          resumedAfterFailed,
+          "Recover after failure.",
+          8,
+        );
+        yield* afterFailedRestart.harness.session.startTurn(turn7Input);
+        assert.equal(
+          (yield* afterFailedRestart.harness.awaitTerminal(turn7Input)).status,
+          "completed",
+        );
+        assert.include(
+          promptText(afterFailedRestart.controller().prompts().at(-1)),
+          "<t3_code_instructions>",
+        );
+
+        // 8. Rollback starts a fresh session (even reusing the session ID) without inheriting
+        // the prior session's digest, including after an intervening slash command.
+        const rollbackSession = yield* openSession({
+          orchestrationInstructions: "Instructions v2.",
+          resumeSessionId: SESSION_ID,
+        });
+        yield* rollbackSession.harness.session.resumeThread({
+          providerThread: afterFifth,
+          modelSelection: rollbackSession.modelSelection,
+          runtimePolicy: rollbackSession.runtimePolicy,
+        });
+        const rolledBack = yield* rollbackSession.harness.session.rollbackThread({
+          providerThread: afterFifth,
+          providerThreadTurns: [],
+          target: {
+            type: "thread_start",
+            checkpointId: CheckpointId.make("checkpoint-rollback-1"),
+            appRunOrdinal: 0,
+          },
+        });
+        assert.isUndefined(
+          rolledBack.providerThread.nativeMetadata?.acpDeliveredInstructionsDigest,
+        );
+        const slashInput = yield* rollbackSession.turnInputFor(
+          rolledBack.providerThread,
+          "/status",
+          9,
+        );
+        yield* rollbackSession.harness.session.startTurn(slashInput);
+        assert.equal(
+          (yield* rollbackSession.harness.awaitTerminal(slashInput)).status,
+          "completed",
+        );
+        const afterSlash = latestThread(rollbackSession, rolledBack.providerThread);
+        assert.isUndefined(afterSlash.nativeMetadata?.acpDeliveredInstructionsDigest);
+        const postRollbackInput = yield* rollbackSession.turnInputFor(
+          afterSlash,
+          "First prompt after rollback.",
+          10,
+        );
+        yield* rollbackSession.harness.session.startTurn(postRollbackInput);
+        assert.equal(
+          (yield* rollbackSession.harness.awaitTerminal(postRollbackInput)).status,
+          "completed",
+        );
+        assert.include(
+          promptText(rollbackSession.controller().prompts().at(-1)),
+          "<t3_code_instructions>",
+        );
+      }).pipe(Effect.provide(layerTest)),
+  );
 });

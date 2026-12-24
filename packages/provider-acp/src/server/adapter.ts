@@ -160,6 +160,7 @@ import {
   mayContainT3PromptInstructions,
   startsWithT3PromptInstructions,
   stripT3PromptInstructions,
+  t3AcpInstructionBlockDigest,
   t3RuntimeSuffixStart,
   t3AcpPromptWithInstructions,
   type T3AcpInstructionState,
@@ -2123,6 +2124,14 @@ interface ActiveAcpTurn {
   readonly completed: Deferred.Deferred<void, never>;
   readonly itemOrdinals: Map<string, number>;
   readonly outgoingPrompt?: ReadonlyArray<EffectAcpSchema.ContentBlock> | undefined;
+  pendingInstructionDelivery?:
+    | {
+        readonly digest: string;
+        readonly compactionMarker: symbol | undefined;
+      }
+    | undefined;
+  clearedCompactionMarker?: symbol | undefined;
+  readonly compactSession?: boolean | undefined;
   appContextOffered?: ReadonlyMap<string, string> | undefined;
   readonly appContextCommittedSequence: Map<string, number>;
   appContextSequence: number;
@@ -3281,13 +3290,44 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         const configuredRuntimeMode = yield* Ref.make<
           ProviderAdapter.ProviderAdapterRuntimePolicy["runtimeMode"] | null
         >(null);
-        const promptInstructionStates = yield* Ref.make(new Map<string, T3AcpInstructionState>());
+        const promptInstructionDigests = yield* Ref.make(new Map<string, string | null>());
         const promptRuntimeInstructions = yield* Ref.make(new Map<string, string>());
         const deliveredAppContext = yield* Ref.make(new Map<string, ReadonlyMap<string, string>>());
         // Unique markers keep delayed prompt completions from clearing later compactions.
         const compactionMarkers = yield* Ref.make(new Map<string, symbol>());
         // ACP may patch a completed compaction again; each compaction id marks its session once.
         const completedCompactionIds = yield* Ref.make(new Set<string>());
+        const setDeliveredInstructionsDigest = Effect.fnUntraced(function* (
+          sessionId: string,
+          digest: string | null,
+          context: ActiveAcpTurn | null,
+        ) {
+          yield* Ref.update(promptInstructionDigests, (current) =>
+            new Map(current).set(sessionId, digest),
+          );
+          const knownMetadata = (yield* Ref.get(providerThreadByNativeSessionId)).get(
+            sessionId,
+          )?.nativeMetadata;
+          const metadata = yield* Ref.modify(nativeMetadataBySessionId, (current) => {
+            const existing =
+              current.get(sessionId) ?? context?.nativeMetadata ?? knownMetadata ?? undefined;
+            if (digest === null && existing?.acpDeliveredInstructionsDigest == null) {
+              return [undefined, current] as const;
+            }
+            if (existing?.acpDeliveredInstructionsDigest === digest) {
+              return [undefined, current] as const;
+            }
+            const merged: OrchestrationV2ProviderThreadNativeMetadata = {
+              ...existing,
+              acpDeliveredInstructionsDigest: digest,
+            };
+            return [merged, new Map(current).set(sessionId, merged)] as const;
+          });
+          if (metadata !== undefined && context?.nativeThreadId === sessionId) {
+            context.nativeMetadata = metadata;
+          }
+          return metadata !== undefined;
+        });
         // The next prompt in a compacted session resends T3's instructions and runtime notes.
         // Only root sessions get prompts, so a marker on a child session is never read.
         const markSessionCompacted = Effect.fn("AcpAdapter.markSessionCompacted")(function* (
@@ -3313,9 +3353,19 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             return updated;
           });
           const currentTurn = yield* Ref.get(activeTurn);
-          if (currentTurn !== null && currentTurn.nativeThreadId === sessionId) {
-            currentTurn.appContextOffered = undefined;
-            currentTurn.appContextCommittedSequence.clear();
+          const matchingTurn =
+            currentTurn !== null && currentTurn.nativeThreadId === sessionId ? currentTurn : null;
+          if (matchingTurn !== null) {
+            matchingTurn.appContextOffered = undefined;
+            matchingTurn.appContextCommittedSequence.clear();
+          }
+          const clearedPersistedDigest = yield* setDeliveredInstructionsDigest(
+            sessionId,
+            null,
+            matchingTurn,
+          );
+          if (matchingTurn === null && clearedPersistedDigest) {
+            yield* publishProviderThreadState(sessionId, null);
           }
         });
         const advertisedCommandNames = yield* SubscriptionRef.make(
@@ -10906,7 +10956,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             yield* setActiveSessionSetup(candidate);
             yield* Ref.set(activeSelection, null);
             yield* Ref.set(activeInteractionMode, null);
-            yield* Ref.set(promptInstructionStates, new Map());
+            yield* Ref.set(nativeMetadataBySessionId, new Map());
+            yield* Ref.set(promptInstructionDigests, new Map());
             yield* Ref.set(promptRuntimeInstructions, new Map());
             yield* Ref.set(deliveredAppContext, new Map());
             yield* Ref.set(compactionMarkers, new Map());
@@ -11740,6 +11791,37 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             settledStatus === "completed"
           ) {
             yield* markSessionCompacted(context.nativeThreadId);
+          }
+          const pendingInstructions = context.pendingInstructionDelivery;
+          if (pendingInstructions !== undefined) {
+            context.pendingInstructionDelivery = undefined;
+            if (settledStatus === "completed" && context.compactSession !== true) {
+              const currentCompactionMarker = (yield* Ref.get(compactionMarkers)).get(
+                context.nativeThreadId,
+              );
+              if (currentCompactionMarker === pendingInstructions.compactionMarker) {
+                yield* setDeliveredInstructionsDigest(
+                  context.nativeThreadId,
+                  pendingInstructions.digest,
+                  context,
+                );
+                if (pendingInstructions.compactionMarker !== undefined) {
+                  context.clearedCompactionMarker = pendingInstructions.compactionMarker;
+                  yield* Ref.update(compactionMarkers, (current) => {
+                    if (
+                      current.get(context.nativeThreadId) !== pendingInstructions.compactionMarker
+                    ) {
+                      return current;
+                    }
+                    const updated = new Map(current);
+                    updated.delete(context.nativeThreadId);
+                    return updated;
+                  });
+                }
+              }
+            } else if (settledStatus !== "completed") {
+              yield* setDeliveredInstructionsDigest(context.nativeThreadId, null, context);
+            }
           }
           const now = yield* DateTime.now;
           if (
@@ -12674,7 +12756,13 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           );
           // Read delivery state after the awaits above, so a compaction that lands
           // while the prompt is prepared still resends the notes in this prompt.
-          const previousInstructionState = (yield* Ref.get(promptInstructionStates)).get(sessionId);
+          const recordedInstructionDigests = yield* Ref.get(promptInstructionDigests);
+          const previousInstructionDigest = recordedInstructionDigests.has(sessionId)
+            ? (recordedInstructionDigests.get(sessionId) ?? undefined)
+            : turnInput.providerThread.nativeThreadRef?.nativeId === sessionId
+              ? (turnInput.providerThread.nativeMetadata?.acpDeliveredInstructionsDigest ??
+                undefined)
+              : undefined;
           const compactionMarker = (yield* Ref.get(compactionMarkers)).get(sessionId);
           const deliveredContext = (yield* Ref.get(deliveredAppContext)).get(sessionId);
           const appContextEntries = unsentAcpAppContext(
@@ -12682,18 +12770,29 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             deliveredContext,
             isNativeSlashCommand,
           );
-          const text = isNativeSlashCommand
-            ? messageText
-            : t3AcpPromptWithInstructions({
-                prompt: messageText,
-                state: instructionState,
-                ...(flavor.orchestrationInstructions === undefined
-                  ? {}
-                  : { orchestrationInstructions: flavor.orchestrationInstructions }),
-                ...(previousInstructionState === undefined || compactionMarker !== undefined
-                  ? {}
-                  : { previousState: previousInstructionState }),
-              });
+          let text = messageText;
+          let instructionDigest: string | undefined;
+          if (!isNativeSlashCommand) {
+            const effectivePreviousDigest =
+              compactionMarker !== undefined ? undefined : previousInstructionDigest;
+            const resolved = t3AcpPromptWithInstructions({
+              prompt: messageText,
+              state: instructionState,
+              ...(flavor.orchestrationInstructions === undefined
+                ? {}
+                : { orchestrationInstructions: flavor.orchestrationInstructions }),
+              ...(effectivePreviousDigest === undefined
+                ? {}
+                : { previousDigest: effectivePreviousDigest }),
+            });
+            text = resolved;
+            if (resolved !== messageText) {
+              const boundary = resolved.indexOf("\n\n<user_request>\n");
+              if (boundary !== -1) {
+                instructionDigest = t3AcpInstructionBlockDigest(resolved.slice(0, boundary));
+              }
+            }
+          }
           const sessionSetup = yield* Ref.get(activeSessionSetup);
           // The live value includes the agent's default; only the spec's category is named as effort.
           const thoughtLevel = (yield* runtime.getConfigOptions).find(
@@ -12739,7 +12838,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           }
           return {
             prompt,
-            instructionState: text === messageText ? undefined : instructionState,
+            instructionDigest,
             runtimeInstructions: sendRuntimeInstructions ? runtimeInstructions : undefined,
             appContextEntries,
             compactionMarker,
@@ -12763,7 +12862,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           yield* Ref.set(activeSelection, null);
           yield* Ref.set(activeInteractionMode, null);
           // A failed prompt may have been dropped, so the fresh runtime sends T3's notes again.
-          yield* Ref.set(promptInstructionStates, new Map());
+          yield* Ref.set(promptInstructionDigests, new Map());
           yield* Ref.set(promptRuntimeInstructions, new Map());
           yield* Ref.set(deliveredAppContext, new Map());
           yield* Ref.set(compactionMarkers, new Map());
@@ -12779,9 +12878,15 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           readonly sequence: number;
         }) {
           if (input.entries.length === 0) return;
+          const currentCompactionMarker = (yield* Ref.get(compactionMarkers)).get(
+            input.context.nativeThreadId,
+          );
           if (
-            (yield* Ref.get(compactionMarkers)).get(input.context.nativeThreadId) !==
-            input.compactionMarker
+            currentCompactionMarker !== input.compactionMarker &&
+            !(
+              currentCompactionMarker === undefined &&
+              input.context.clearedCompactionMarker === input.compactionMarker
+            )
           ) {
             return;
           }
@@ -12878,12 +12983,6 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     result.stopReason !== "error"
                   ) {
                     const promptParts = settle.promptParts;
-                    yield* Ref.update(promptInstructionStates, (current) => {
-                      if (promptParts?.instructionState === undefined) return current;
-                      const updated = new Map(current);
-                      updated.set(context.nativeThreadId, promptParts.instructionState);
-                      return updated;
-                    });
                     yield* Ref.update(promptRuntimeInstructions, (current) => {
                       if (promptParts?.runtimeInstructions === undefined) return current;
                       const updated = new Map(current);
@@ -12905,18 +13004,6 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     } else {
                       rollbackOfferedAppContext();
                     }
-                    yield* Ref.update(compactionMarkers, (current) => {
-                      if (promptParts?.instructionState === undefined) return current;
-                      const observedMarker = promptParts.compactionMarker;
-                      if (
-                        observedMarker === undefined ||
-                        current.get(context.nativeThreadId) !== observedMarker
-                      )
-                        return current;
-                      const updated = new Map(current);
-                      updated.delete(context.nativeThreadId);
-                      return updated;
-                    });
                   } else {
                     rollbackOfferedAppContext();
                   }
@@ -13338,6 +13425,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 new Map(current).set(requestedSessionId, initialNativeMetadata),
               );
             }
+            const compactSession = isCompactionMessage(turnInput.message)
+              ? flavor.compactSession
+              : undefined;
             const context: ActiveAcpTurn = {
               input: turnInput,
               providerTurnId,
@@ -13350,6 +13440,14 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 (yield* Ref.get(activeSessionSetup))?.initializeResult.protocolVersion === 2
                   ? promptParts?.prompt
                   : undefined,
+              pendingInstructionDelivery:
+                promptParts?.instructionDigest === undefined
+                  ? undefined
+                  : {
+                      digest: promptParts.instructionDigest,
+                      compactionMarker: promptParts.compactionMarker,
+                    },
+              compactSession: compactSession !== undefined,
               appContextOffered:
                 promptParts !== null &&
                 promptParts.appContextEntries.length > 0 &&
@@ -13628,9 +13726,6 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 promptDispatched,
               ).pipe(Effect.forkIn(sessionScope));
             }
-            const compactSession = isCompactionMessage(turnInput.message)
-              ? flavor.compactSession
-              : undefined;
             const initialAppContext =
               promptParts !== null && promptParts.appContextEntries.length > 0
                 ? {
@@ -14282,12 +14377,25 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     yield* Ref.set(activeInteractionMode, nextRuntimePolicy.interactionMode);
                   }
                   const now = yield* DateTime.now;
-                  return {
+                  const resumedProviderThread: OrchestrationV2ProviderThread = {
                     ...threadInput.providerThread,
                     providerSessionId: input.providerSessionId,
                     status: "idle" as const,
                     updatedAt: now,
                   };
+                  yield* Ref.update(providerThreadByNativeSessionId, (current) =>
+                    new Map(current).set(sessionId, resumedProviderThread),
+                  );
+                  if (resumedProviderThread.nativeMetadata != null) {
+                    const resumedMetadata = resumedProviderThread.nativeMetadata;
+                    yield* Ref.update(nativeMetadataBySessionId, (current) =>
+                      new Map(current).set(sessionId, {
+                        ...resumedMetadata,
+                        ...current.get(sessionId),
+                      }),
+                    );
+                  }
+                  return resumedProviderThread;
                 }),
               );
             },
@@ -15014,6 +15122,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     rollbackInput.providerThread.appThreadId,
                   ).pipe(Effect.retry({ times: 1 }));
                   const now = yield* DateTime.now;
+                  const {
+                    acpDeliveredInstructionsDigest: _clearedDigest,
+                    ...preservedNativeMetadata
+                  } = rollbackInput.providerThread.nativeMetadata ?? {};
                   return {
                     providerThread: {
                       ...rollbackInput.providerThread,
@@ -15024,7 +15136,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       },
                       nativeConversationHeadRef: null,
                       nativeMetadata: {
-                        ...rollbackInput.providerThread.nativeMetadata,
+                        ...preservedNativeMetadata,
                         itemIdentityVersion: 2 as const,
                       },
                       status: "idle" as const,
