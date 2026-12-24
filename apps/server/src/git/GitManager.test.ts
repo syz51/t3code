@@ -5021,6 +5021,401 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       }),
   );
 
+  it.effect(
+    "createPullRequest opens remote-only pull requests for cross-repo repositories without touching local branches",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("t3code-git-manager-");
+        yield* initRepo(repoDir);
+        const originDir = yield* createBareRemote();
+        yield* runGit(repoDir, ["remote", "add", "origin", originDir]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+        yield* configureVisibleRemoteUrlWithLocalRewrite(
+          repoDir,
+          "origin",
+          "git@github.com:knowledge-base-rag/kb-rag.git",
+          originDir,
+        );
+
+        const remotePr = {
+          number: 37,
+          title: "Remote cross-repo PR",
+          url: "https://github.com/knowledge-base-rag/kb-rag-agent/pull/37",
+          baseRefName: "trunk",
+          headRefName: "fix/remote-only",
+          isCrossRepository: false,
+          headRepositoryNameWithOwner: "knowledge-base-rag/kb-rag-agent",
+          headRepositoryOwnerLogin: "knowledge-base-rag",
+        };
+        const labelCalls: Array<{
+          readonly host: string | undefined;
+          readonly repository: string;
+          readonly number: number;
+          readonly labels: ReadonlyArray<string>;
+        }> = [];
+
+        // Creates a new PR on another repository with default base resolution even when the head
+        // branch does not exist locally, and applies draft/labels against the remote PR.
+        const fresh = yield* makeManager({
+          providerScenario: {
+            defaultBranch: "trunk",
+            prListSequenceByRepository: {
+              "knowledge-base-rag/kb-rag-agent": [[], [{ ...remotePr, isDraft: true }]],
+            },
+          },
+          pullRequests: {
+            setLabels: (input) =>
+              Effect.sync(() => {
+                labelCalls.push({
+                  host: input.host,
+                  repository: input.repository,
+                  number: input.number,
+                  labels: input.labels,
+                });
+              }),
+          },
+        });
+        const createdPr = yield* fresh.manager.createPullRequest({
+          cwd: repoDir,
+          headBranch: "fix/remote-only",
+          projectId: ProjectId.make("project-1"),
+          title: "Remote cross-repo PR",
+          body: "Body",
+          repository: "knowledge-base-rag/kb-rag-agent",
+          draft: true,
+          labels: ["bug"],
+        });
+        expect(createdPr).toMatchObject({
+          status: "created",
+          url: "https://github.com/knowledge-base-rag/kb-rag-agent/pull/37",
+          number: 37,
+          baseBranch: "trunk",
+          headBranch: "fix/remote-only",
+          isDraft: true,
+          labelsAdded: true,
+        });
+        expect(fresh.providerCalls.filter((call) => call.operation === "getDefaultBranch")).toEqual(
+          [{ operation: "getDefaultBranch", repository: "knowledge-base-rag/kb-rag-agent" }],
+        );
+        expect(listed(fresh.providerCalls)).toMatchObject([
+          {
+            headSelector: "fix/remote-only",
+            state: "open",
+            repository: "knowledge-base-rag/kb-rag-agent",
+          },
+          {
+            headSelector: "fix/remote-only",
+            state: "open",
+            repository: "knowledge-base-rag/kb-rag-agent",
+          },
+        ]);
+        expect(
+          fresh.providerCalls.filter((call) => call.operation === "createChangeRequest"),
+        ).toMatchObject([
+          {
+            baseRefName: "trunk",
+            headSelector: "fix/remote-only",
+            target: { repository: "knowledge-base-rag/kb-rag-agent", refName: "trunk" },
+            draft: true,
+          },
+        ]);
+        expect(labelCalls).toEqual([
+          {
+            host: "github.com",
+            repository: "knowledge-base-rag/kb-rag-agent",
+            number: 37,
+            labels: ["bug"],
+          },
+        ]);
+
+        // Returns an existing open PR on the remote repository without creating another.
+        const existing = yield* makeManager({
+          providerScenario: {
+            defaultBranch: "trunk",
+            prListByRepository: {
+              "knowledge-base-rag/kb-rag-agent": [remotePr],
+            },
+          },
+        });
+        const foundExisting = yield* existing.manager.createPullRequest({
+          cwd: repoDir,
+          headBranch: "fix/remote-only",
+          projectId: ProjectId.make("project-1"),
+          title: "Remote cross-repo PR",
+          body: "Body",
+          repository: "knowledge-base-rag/kb-rag-agent",
+        });
+        expect(foundExisting).toMatchObject({
+          status: "opened_existing",
+          url: "https://github.com/knowledge-base-rag/kb-rag-agent/pull/37",
+          number: 37,
+          baseBranch: "trunk",
+          headBranch: "fix/remote-only",
+        });
+        expect(created(existing.providerCalls)).toEqual([]);
+        expect(
+          existing.providerCalls.filter((call) => call.operation === "getDefaultBranch"),
+        ).toEqual([]);
+
+        // A colliding local branch in cwd (even with unpushed commits and a push hook) never
+        // triggers a local push or hook check when repository names another repo.
+        yield* runGit(repoDir, ["checkout", "-b", "feat/colliding"]);
+        NodeFS.writeFileSync(NodePath.join(repoDir, "local-only.txt"), "local\n");
+        yield* runGit(repoDir, ["add", "local-only.txt"]);
+        yield* runGit(repoDir, ["commit", "-m", "Local colliding branch commit"]);
+        const hooksDir = NodePath.join(repoDir, ".git", "hooks");
+        NodeFS.mkdirSync(hooksDir, { recursive: true });
+        NodeFS.writeFileSync(
+          NodePath.join(hooksDir, "pre-push"),
+          "#!/bin/sh\necho should-not-run >&2\nexit 1\n",
+          { mode: 0o755 },
+        );
+        const collidingPr = {
+          number: 38,
+          title: "Colliding branch PR",
+          url: "https://github.com/knowledge-base-rag/kb-rag-agent/pull/38",
+          baseRefName: "main",
+          headRefName: "feat/colliding",
+          isCrossRepository: false,
+          headRepositoryNameWithOwner: "knowledge-base-rag/kb-rag-agent",
+          headRepositoryOwnerLogin: "knowledge-base-rag",
+        };
+        const colliding = yield* makeManager({
+          providerScenario: {
+            prListSequenceByRepository: {
+              "knowledge-base-rag/kb-rag-agent": [[], [collidingPr]],
+            },
+          },
+        });
+        const createdColliding = yield* colliding.manager.createPullRequest({
+          cwd: repoDir,
+          headBranch: "feat/colliding",
+          projectId: ProjectId.make("project-1"),
+          title: "Colliding branch PR",
+          body: "Body",
+          baseBranch: "main",
+          repository: "knowledge-base-rag/kb-rag-agent",
+          pushHooks: { approvedDigest: null },
+        });
+        expect(createdColliding).toMatchObject({
+          status: "created",
+          number: 38,
+          headBranch: "feat/colliding",
+        });
+        expect(
+          (yield* runGit(originDir, [
+            "--git-dir=.",
+            "for-each-ref",
+            "refs/heads/feat/colliding",
+          ])).stdout.trim(),
+        ).toBe("");
+
+        // Rejects private: true clearly on the remote-only path, distinguishing hosts without
+        // private PRs from hosts that support them locally.
+        const noPrivateSupport = yield* makeManager({});
+        const noPrivateError = yield* Effect.flip(
+          noPrivateSupport.manager.createPullRequest({
+            cwd: repoDir,
+            headBranch: "fix/remote-only",
+            projectId: ProjectId.make("project-1"),
+            title: "Private remote PR",
+            body: "Body",
+            repository: "knowledge-base-rag/kb-rag-agent",
+            private: true,
+          }),
+        );
+        expect(noPrivateError).toMatchObject({
+          _tag: "GitManagerError",
+          reason: "private-unsupported",
+        });
+        expect(noPrivateError.message).toContain("has no private pull requests");
+        expect(noPrivateError.message).toContain("Nothing was pushed");
+        expect(created(noPrivateSupport.providerCalls)).toEqual([]);
+
+        const privateAttempt = yield* makeManager({
+          providerScenario: {
+            privateRemote: {
+              url: originDir,
+              repository: "knowledge-base-rag/kb-rag-private",
+            },
+          },
+        });
+        const privateError = yield* Effect.flip(
+          privateAttempt.manager.createPullRequest({
+            cwd: repoDir,
+            headBranch: "fix/remote-only",
+            projectId: ProjectId.make("project-1"),
+            title: "Private remote PR",
+            body: "Body",
+            repository: "knowledge-base-rag/kb-rag-agent",
+            private: true,
+          }),
+        );
+        expect(privateError).toMatchObject({
+          _tag: "GitManagerError",
+          reason: "private-unsupported",
+        });
+        expect(privateError.message).toContain("require a local checkout");
+        expect(privateError.message).toContain("Nothing was pushed");
+        expect(created(privateAttempt.providerCalls)).toEqual([]);
+
+        // Rejects when the remote head branch equals the resolved base branch.
+        const headIsBase = yield* makeManager({
+          providerScenario: {
+            defaultBranch: "trunk",
+            prListByRepository: { "knowledge-base-rag/kb-rag-agent": [] },
+          },
+        });
+        const headIsBaseError = yield* Effect.flip(
+          headIsBase.manager.createPullRequest({
+            cwd: repoDir,
+            headBranch: "trunk",
+            projectId: ProjectId.make("project-1"),
+            title: "Base as head",
+            body: "Body",
+            repository: "knowledge-base-rag/kb-rag-agent",
+          }),
+        );
+        expect(headIsBaseError).toMatchObject({
+          _tag: "GitManagerError",
+          reason: "head-is-base",
+        });
+        expect(created(headIsBase.providerCalls)).toEqual([]);
+
+        // Supports owner:branch cross-repo head selectors on a remote repository.
+        const forkRemotePr = {
+          number: 39,
+          title: "Fork remote PR",
+          url: "https://github.com/knowledge-base-rag/kb-rag-agent/pull/39",
+          baseRefName: "main",
+          headRefName: "feat/fork-fix",
+          isCrossRepository: true,
+          headRepositoryNameWithOwner: "alice/kb-rag-agent",
+          headRepositoryOwnerLogin: "alice",
+        };
+        const ownerQualified = yield* makeManager({
+          providerScenario: {
+            prListSequenceByRepository: {
+              "knowledge-base-rag/kb-rag-agent": [[], [forkRemotePr]],
+            },
+          },
+        });
+        const createdForkRemote = yield* ownerQualified.manager.createPullRequest({
+          cwd: repoDir,
+          headBranch: "alice:feat/fork-fix",
+          projectId: ProjectId.make("project-1"),
+          title: "Fork remote PR",
+          body: "Body",
+          baseBranch: "main",
+          repository: "knowledge-base-rag/kb-rag-agent",
+        });
+        expect(createdForkRemote).toMatchObject({
+          status: "created",
+          number: 39,
+          headBranch: "feat/fork-fix",
+        });
+        expect(
+          ownerQualified.providerCalls.filter((call) => call.operation === "createChangeRequest"),
+        ).toMatchObject([
+          {
+            baseRefName: "main",
+            headSelector: "alice:feat/fork-fix",
+            target: { repository: "knowledge-base-rag/kb-rag-agent", refName: "main" },
+          },
+        ]);
+
+        // Converts to draft via draftOpened against the remote PR when the host cannot create drafts directly.
+        const draftActions: Array<{
+          readonly repository: string;
+          readonly number: number;
+          readonly action: string;
+        }> = [];
+        const draftFallback = yield* makeManager({
+          providerScenario: {
+            createsDraftChangeRequests: false,
+            defaultBranch: "trunk",
+            prListSequenceByRepository: {
+              "knowledge-base-rag/kb-rag-agent": [[], [{ ...remotePr, isDraft: false }]],
+            },
+          },
+          pullRequests: {
+            runAction: (input) =>
+              Effect.sync(() => {
+                draftActions.push({
+                  repository: input.repository,
+                  number: input.number,
+                  action: input.action,
+                });
+                return makePullRequestSummary({
+                  repository: input.repository,
+                  number: input.number,
+                  isDraft: true,
+                });
+              }),
+          },
+        });
+        const draftedRemote = yield* draftFallback.manager.createPullRequest({
+          cwd: repoDir,
+          headBranch: "fix/remote-only",
+          projectId: ProjectId.make("project-1"),
+          title: "Draft fallback PR",
+          body: "Body",
+          repository: "knowledge-base-rag/kb-rag-agent",
+          draft: true,
+        });
+        expect(draftedRemote).toMatchObject({
+          status: "created",
+          number: 37,
+          isDraft: true,
+        });
+        expect(draftActions).toEqual([
+          { repository: "knowledge-base-rag/kb-rag-agent", number: 37, action: "draft" },
+        ]);
+
+        // Rejects when the provider does not support explicit target repositories.
+        const unsupportedRemote = yield* makeManager({
+          providerScenario: { kind: "gitlab", supportsTargetRepository: false },
+        });
+        const unsupportedRemoteError = yield* Effect.flip(
+          unsupportedRemote.manager.createPullRequest({
+            cwd: repoDir,
+            headBranch: "fix/remote-only",
+            projectId: ProjectId.make("project-1"),
+            title: "Unsupported remote PR",
+            body: "Body",
+            repository: "knowledge-base-rag/kb-rag-agent",
+          }),
+        );
+        expect(unsupportedRemoteError.message).toContain("Nothing was pushed");
+        expect(created(unsupportedRemote.providerCalls)).toEqual([]);
+
+        // Preserves local missing-branch errors when repository matches a fetch or push remote of cwd.
+        yield* runGit(repoDir, [
+          "config",
+          "remote.origin.pushurl",
+          "git@github.com:syz51/kb-rag-fork.git",
+        ]);
+        const matchingLocal = yield* makeManager({});
+        for (const localRepo of ["knowledge-base-rag/kb-rag", "syz51/kb-rag-fork"]) {
+          const missingLocalError = yield* Effect.flip(
+            matchingLocal.manager.createPullRequest({
+              cwd: repoDir,
+              headBranch: "fix/not-local",
+              projectId: ProjectId.make("project-1"),
+              title: "Local repo missing branch",
+              body: "Body",
+              repository: localRepo,
+            }),
+          );
+          expect(missingLocalError).toMatchObject({
+            _tag: "GitManagerError",
+            reason: "branch-missing",
+          });
+          expect(missingLocalError.message).toContain("This repository has no local branch");
+        }
+      }),
+  );
+
   it.effect("generates PR content from the created worktree's selected remote base", () =>
     Effect.gen(function* () {
       const repoDir = yield* makeTempDir("t3code-git-manager-");

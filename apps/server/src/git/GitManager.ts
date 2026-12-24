@@ -292,8 +292,9 @@ export class GitManager extends Context.Service<
     readonly createPullRequest: (input: {
       readonly cwd: string;
       /**
-       * Opens the PR from this branch's worktree of `cwd`'s repository instead of from `cwd`.
-       * Fails when no worktree has the branch checked out.
+       * Opens the PR from this branch's worktree of `cwd`'s repository instead of from `cwd`,
+       * or remotely when `repository` names a repository outside `cwd`'s remotes.
+       * Fails locally when no worktree has the branch checked out.
        */
       readonly headBranch?: string | undefined;
       readonly projectId: ProjectId;
@@ -939,19 +940,31 @@ export const make = Effect.gen(function* () {
       : provider;
   });
   let emptyRemoteUrlResets: boolean | undefined;
+  const resolveEmptyRemoteUrlResets = Effect.fn("GitManager.resolveEmptyRemoteUrlResets")(
+    function* (cwd: string) {
+      if (emptyRemoteUrlResets !== undefined) return emptyRemoteUrlResets;
+      const version = yield* gitCore
+        .execute({ operation: "GitManager.gitVersion", cwd, args: ["version"] })
+        .pipe(Effect.option);
+      if (Option.isNone(version)) return false;
+      emptyRemoteUrlResets = gitResetsRemoteUrls(version.value.stdout);
+      return emptyRemoteUrlResets;
+    },
+  );
   const fetchUrlFrom = Effect.fn("GitManager.fetchUrlFrom")(function* (
     cwd: string,
     urls: readonly string[],
   ) {
     if (!urls.includes("")) return configuredFetchUrl(urls, false);
-    if (emptyRemoteUrlResets === undefined) {
-      const version = yield* gitCore
-        .execute({ operation: "GitManager.gitVersion", cwd, args: ["version"] })
-        .pipe(Effect.option);
-      if (Option.isNone(version)) return configuredFetchUrl(urls, false);
-      emptyRemoteUrlResets = gitResetsRemoteUrls(version.value.stdout);
-    }
-    return configuredFetchUrl(urls, emptyRemoteUrlResets);
+    return configuredFetchUrl(urls, yield* resolveEmptyRemoteUrlResets(cwd));
+  });
+  const activeRemoteUrlsFrom = Effect.fn("GitManager.activeRemoteUrlsFrom")(function* (
+    cwd: string,
+    urls: readonly string[],
+  ) {
+    const start =
+      urls.includes("") && (yield* resolveEmptyRemoteUrlResets(cwd)) ? urls.lastIndexOf("") + 1 : 0;
+    return urls.slice(start).filter((url) => url.trim().length > 0);
   });
   const readRemoteUrl = (cwd: string, remoteName: string) =>
     gitCore
@@ -2210,20 +2223,9 @@ export const make = Effect.gen(function* () {
       );
     });
 
-  const resolveRemoteRepositoryContext = Effect.fn("resolveRemoteRepositoryContext")(function* (
-    cwd: string,
-    remoteName: string | null,
-  ) {
-    if (!remoteName) {
-      return {
-        remoteUrl: null,
-        remoteUrlKey: null,
-        repositoryNameWithOwner: null,
-        ownerLogin: null,
-      };
-    }
-
-    const remoteUrl = yield* readRemoteUrlNullable(cwd, remoteName);
+  const resolveRepositoryNameFromRemoteUrl = Effect.fn(
+    "GitManager.resolveRepositoryNameFromRemoteUrl",
+  )(function* (cwd: string, remoteUrl: string | null) {
     let repositoryNameWithOwner = parseRepositoryNameWithOwnerFromRemoteUrl(remoteUrl);
     const knownKind =
       remoteUrl === null ? undefined : sourceControlDefinitions.recognizeRemote(remoteUrl)?.kind;
@@ -2245,6 +2247,24 @@ export const make = Effect.gen(function* () {
             ).pipe(Effect.orElseSucceed(() => undefined));
       repositoryNameWithOwner = parseRepositoryNameWithOwnerFromRemoteUrl(remoteUrl, provider);
     }
+    return repositoryNameWithOwner;
+  });
+
+  const resolveRemoteRepositoryContext = Effect.fn("resolveRemoteRepositoryContext")(function* (
+    cwd: string,
+    remoteName: string | null,
+  ) {
+    if (!remoteName) {
+      return {
+        remoteUrl: null,
+        remoteUrlKey: null,
+        repositoryNameWithOwner: null,
+        ownerLogin: null,
+      };
+    }
+
+    const remoteUrl = yield* readRemoteUrlNullable(cwd, remoteName);
+    const repositoryNameWithOwner = yield* resolveRepositoryNameFromRemoteUrl(cwd, remoteUrl);
     return {
       remoteUrl,
       remoteUrlKey: remoteUrl ? sourceControlDefinitions.repositoryKeyFromRemote(remoteUrl) : null,
@@ -3853,16 +3873,222 @@ export const make = Effect.gen(function* () {
   // A user is waiting on these, so a host's background rate-limit pause must not refuse them.
   const asUserAction = Effect.provideService(SourceControlRateLimit.Interactive, true);
 
+  const localCheckoutMatchesRepository = Effect.fn("GitManager.localCheckoutMatchesRepository")(
+    function* (cwd: string, repository: string) {
+      const target = normalizeOptionalRepositoryNameWithOwner(repository);
+      if (target === null) return false;
+      const remoteNames = yield* readLookupRemotes(
+        cwd,
+        "GitManager.localCheckoutMatchesRepository.remotes",
+      ).pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<string>));
+      const contexts = yield* Effect.forEach(
+        remoteNames,
+        (remoteName) => resolveRemoteRepositoryContext(cwd, remoteName),
+        { concurrency: "unbounded" },
+      );
+      if (
+        contexts.some(
+          (context) =>
+            normalizeOptionalRepositoryNameWithOwner(context.repositoryNameWithOwner) === target,
+        )
+      ) {
+        return true;
+      }
+      const pushUrlResult = yield* gitCore
+        .execute({
+          operation: "GitManager.localCheckoutMatchesRepository.pushUrls",
+          cwd,
+          args: ["config", "-z", "--get-regexp", "^remote\\..*\\.pushurl$"],
+          allowNonZeroExit: true,
+        })
+        .pipe(Effect.orElseSucceed(() => null));
+      if (pushUrlResult === null || pushUrlResult.exitCode !== 0 || pushUrlResult.stdoutTruncated) {
+        return false;
+      }
+      const pushUrlsByKey = new Map<string, Array<string>>();
+      for (const entry of pushUrlResult.stdout.split("\0").slice(0, -1)) {
+        const [key, url = ""] = entry.split(/\n([^]*)/, 2);
+        if (!key) continue;
+        const list = pushUrlsByKey.get(key) ?? [];
+        list.push(url);
+        pushUrlsByKey.set(key, list);
+      }
+      const activePushUrls = (yield* Effect.forEach(
+        [...pushUrlsByKey.values()],
+        (urls) => activeRemoteUrlsFrom(cwd, urls),
+        { concurrency: "unbounded" },
+      )).flat();
+      const pushRepositories = yield* Effect.forEach(
+        activePushUrls,
+        (url) => resolveRepositoryNameFromRemoteUrl(cwd, url),
+        { concurrency: "unbounded" },
+      );
+      return pushRepositories.some(
+        (nameWithOwner) => normalizeOptionalRepositoryNameWithOwner(nameWithOwner) === target,
+      );
+    },
+  );
+
+  const openRemotePullRequest = Effect.fn("GitManager.openRemotePullRequest")(function* (
+    input: Parameters<GitManager["Service"]["createPullRequest"]>[0] & {
+      readonly headBranch: string;
+      readonly repository: string;
+    },
+  ) {
+    const { cwd } = input;
+    const repository = input.repository.trim();
+    const requestedHead = input.headBranch.trim();
+    const provider = yield* sourceControlProvider(cwd);
+    const definition = sourceControlDefinitions.get(provider.kind);
+    const terms = definition.changeRequest;
+    const fail = (reason: GitManagerFailureReason, detail: string, cause?: unknown) =>
+      new GitManagerError({
+        operation: "createPullRequest",
+        cwd,
+        reason,
+        detail,
+        ...(cause === undefined ? {} : { cause }),
+      });
+    if (input.private === true) {
+      return yield* fail(
+        "private-unsupported",
+        provider.privateChangeRequestRemote === undefined
+          ? `${definition.label} has no private ${terms.plural}. Nothing was pushed. Leave out private to open a public one.`
+          : `Private ${terms.plural} require a local checkout of ${repository}. Nothing was pushed. Leave out private to open a public one.`,
+      );
+    }
+    yield* ensureTargetRepositorySupported(cwd, repository);
+
+    const targetOwner = parseRepositoryOwnerLogin(repository);
+    const ownerRef = SourceControlProvider.parseSourceControlOwnerRef(requestedHead);
+    const explicitOwner = ownerRef?.owner;
+    const headBranch = ownerRef?.refName ?? requestedHead;
+    const isCrossRepository =
+      explicitOwner !== undefined &&
+      (targetOwner === null || explicitOwner.toLowerCase() !== targetOwner.toLowerCase());
+    const crossRepoHeadSelector = isCrossRepository ? `${explicitOwner}:${headBranch}` : undefined;
+    const headContext = {
+      headBranch,
+      headSelectors:
+        crossRepoHeadSelector !== undefined ? [crossRepoHeadSelector, headBranch] : [headBranch],
+      headRepositoryNameWithOwner: isCrossRepository ? null : repository,
+      headRepositoryOwnerLogin: explicitOwner ?? targetOwner,
+      isCrossRepository,
+      remoteName: null,
+    };
+    const ownerHeadSelector = crossRepoHeadSelector;
+
+    const existing = yield* findOpenPr(
+      cwd,
+      headContext,
+      ownerHeadSelector,
+      input.baseBranch,
+      repository,
+    );
+    if (existing) {
+      return {
+        status: "opened_existing" as const,
+        url: existing.url,
+        number: existing.number,
+        baseBranch: existing.baseRefName,
+        headBranch: existing.headRefName,
+        title: existing.title,
+      };
+    }
+
+    const baseBranch =
+      input.baseBranch ?? (yield* provider.getDefaultBranch({ cwd, repository })) ?? "main";
+    if (!isCrossRepository && baseBranch === headBranch) {
+      return yield* fail(
+        "head-is-base",
+        `${baseBranch} is the base branch. Push a feature branch to create ${terms.shortLabelWithArticle}.`,
+      );
+    }
+
+    const bodyFile = path.join(
+      tempDir,
+      `t3code-pr-body-${process.pid}-${yield* randomUUIDv4(cwd)}.md`,
+    );
+    yield* fileSystem
+      .writeFileString(bodyFile, input.body)
+      .pipe(
+        Effect.mapError((cause) =>
+          fail("body-not-written", "Failed to write pull request body temp file.", cause),
+        ),
+      );
+    yield* provider
+      .createChangeRequest({
+        cwd,
+        baseRefName: baseBranch,
+        headSelector: crossRepoHeadSelector ?? headBranch,
+        target: {
+          repository,
+          refName: baseBranch,
+        },
+        title: input.title,
+        bodyFile,
+        ...(input.draft === true ? { draft: true } : {}),
+      })
+      .pipe(Effect.ensuring(fileSystem.remove(bodyFile).pipe(Effect.ignore)));
+
+    // The PR already exists at this point, so a failed lookup only loses its metadata.
+    const created = yield* findOpenPr(
+      cwd,
+      headContext,
+      ownerHeadSelector,
+      baseBranch,
+      repository,
+    ).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("GitManager.openRemotePullRequest lookup after create failed", {
+          provider: provider.kind,
+          errorTag: error._tag,
+        }).pipe(Effect.as(null)),
+      ),
+    );
+    if (!created) {
+      return {
+        status: "created" as const,
+        baseBranch,
+        headBranch,
+        title: input.title,
+      };
+    }
+
+    return {
+      status: "created" as const,
+      url: created.url,
+      number: created.number,
+      baseBranch: created.baseRefName,
+      headBranch: created.headRefName,
+      title: created.title,
+      ...(created.isDraft === undefined ? {} : { isDraft: created.isDraft }),
+    };
+  });
+
   const createPullRequest: GitManager["Service"]["createPullRequest"] = Effect.fn(
     "GitManager.createPullRequest",
   )(function* (request) {
+    // Check before worktreeOfBranch so a colliding local branch name in cwd never triggers a push.
+    const trimmedRepository = normalizeOptionalString(request.repository);
+    const trimmedHeadBranch = normalizeOptionalString(request.headBranch);
+    const remoteTarget =
+      trimmedRepository !== null &&
+      trimmedHeadBranch !== null &&
+      !(yield* localCheckoutMatchesRepository(request.cwd, trimmedRepository))
+        ? { repository: trimmedRepository, headBranch: trimmedHeadBranch }
+        : null;
     const input =
-      request.headBranch === undefined
+      remoteTarget !== null || request.headBranch === undefined
         ? request
         : { ...request, cwd: yield* worktreeOfBranch(request.cwd, request.headBranch) };
     const opening =
-      input.private === true ? openPrivatePullRequest(input) : pushAndOpenPullRequest(input);
-    const opened = yield* input.pushHooks === undefined
+      remoteTarget !== null
+        ? openRemotePullRequest({ ...input, ...remoteTarget })
+        : input.private === true
+          ? openPrivatePullRequest(input)
+          : pushAndOpenPullRequest(input);
+    const opened = yield* remoteTarget !== null || input.pushHooks === undefined
       ? opening
       : opening.pipe(
           Effect.provideService(
@@ -3878,7 +4104,9 @@ export const make = Effect.gen(function* () {
       !("isDraft" in opened && opened.isDraft === false);
     // The pull request is open either way, so a draft that could not be made is reported with it.
     const notDrafted =
-      input.draft === true && !openedAsDraft ? yield* draftOpened(input, opened) : undefined;
+      input.draft === true && !openedAsDraft
+        ? yield* draftOpened({ ...input, remoteOnly: remoteTarget !== null }, opened)
+        : undefined;
     const result =
       notDrafted !== undefined
         ? { ...opened, notDrafted }
@@ -3886,10 +4114,13 @@ export const make = Effect.gen(function* () {
           ? { ...opened, isDraft: true }
           : opened;
     if (input.labels === undefined) return result;
-    const project = yield* projects.getShell(input.projectId).pipe(
-      Effect.map(Option.getOrUndefined),
-      Effect.orElseSucceed(() => undefined),
-    );
+    const project =
+      remoteTarget !== null
+        ? undefined
+        : yield* projects.getShell(input.projectId).pipe(
+            Effect.map(Option.getOrUndefined),
+            Effect.orElseSucceed(() => undefined),
+          );
     const key = createdPullRequestKey({ pr: result }, project?.repositoryIdentity);
     const labelsAdded =
       key !== null &&
@@ -3912,13 +4143,19 @@ export const make = Effect.gen(function* () {
    */
   const draftOpened = Effect.fn("GitManager.draftOpened")(
     function* (
-      input: { readonly cwd: string; readonly projectId: ProjectId },
+      input: {
+        readonly cwd: string;
+        readonly projectId: ProjectId;
+        readonly remoteOnly?: boolean;
+      },
       result: GitCreatePullRequestResult,
     ) {
-      const project = yield* projects.getShell(input.projectId).pipe(
-        Effect.map(Option.getOrUndefined),
-        Effect.orElseSucceed(() => undefined),
-      );
+      const project = input.remoteOnly
+        ? undefined
+        : yield* projects.getShell(input.projectId).pipe(
+            Effect.map(Option.getOrUndefined),
+            Effect.orElseSucceed(() => undefined),
+          );
       const key = createdPullRequestKey({ pr: result }, project?.repositoryIdentity);
       if (key === null) return "The host does not list it yet.";
       const ref = { projectId: input.projectId, ...key };

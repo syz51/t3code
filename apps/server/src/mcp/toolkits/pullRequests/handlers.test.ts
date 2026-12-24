@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   EnvironmentId,
+  GitManagerError,
   GitRefName,
   ProjectId,
   ProviderInstanceId,
@@ -1508,6 +1509,122 @@ it.layer(layerBaseSupport)("pull requests toolkit", (it) => {
         }
         expect(opened).toHaveLength(2);
       }),
+    );
+
+    it.effect(
+      "forwards cross-repo head/repository PR creation, reuses existing PRs, and surfaces private rejection",
+      () =>
+        Effect.gen(function* () {
+          const calls: Array<{
+            readonly cwd: string;
+            readonly headBranch: string | undefined;
+            readonly baseBranch: string | undefined;
+            readonly repository: string | undefined;
+            readonly private: boolean | undefined;
+          }> = [];
+          let nextStatus: "created" | "opened_existing" = "created";
+          const harness = yield* makeHarness({
+            thread: {
+              ...makeThread([]),
+              worktreePath: "/workspace/worktree",
+            },
+            git: {
+              createPullRequest: (input) =>
+                Effect.suspend(() => {
+                  calls.push({
+                    cwd: input.cwd,
+                    headBranch: input.headBranch,
+                    baseBranch: input.baseBranch,
+                    repository: input.repository,
+                    private: input.private,
+                  });
+                  if (input.private === true) {
+                    return Effect.fail(
+                      new GitManagerError({
+                        operation: "createPullRequest",
+                        cwd: input.cwd,
+                        reason: "private-unsupported",
+                        detail: `Private pull requests require a local checkout of ${input.repository}. Nothing was pushed. Leave out private to open a public one.`,
+                      }),
+                    );
+                  }
+                  return Effect.succeed({
+                    status: nextStatus,
+                    url: `https://github.com/${input.repository}/pull/37`,
+                    number: 37,
+                    baseBranch: input.baseBranch ?? "trunk",
+                    headBranch: input.headBranch ?? "main",
+                    title: input.title,
+                  });
+                }),
+            },
+          });
+
+          // New cross-repo PR with default base resolution (base omitted).
+          const created = yield* harness.call("pull_request_create", {
+            head: "fix/remote-only",
+            repository: "knowledge-base-rag/kb-rag-agent",
+            title: "Remote cross-repo PR",
+            body: "Opened remotely.",
+          });
+          expect(created).toMatchObject({
+            host: "github.com",
+            repository: "knowledge-base-rag/kb-rag-agent",
+            number: 37,
+            url: "https://github.com/knowledge-base-rag/kb-rag-agent/pull/37",
+            headBranch: "fix/remote-only",
+            created: true,
+          });
+          expect(calls[0]).toEqual({
+            cwd: "/workspace/worktree",
+            headBranch: "fix/remote-only",
+            baseBranch: undefined,
+            repository: "knowledge-base-rag/kb-rag-agent",
+            private: undefined,
+          });
+          expect(yield* Ref.get(harness.commands)).toMatchObject([
+            {
+              type: "thread.pull-request.link",
+              host: "github.com",
+              repository: "knowledge-base-rag/kb-rag-agent",
+              number: 37,
+              url: "https://github.com/knowledge-base-rag/kb-rag-agent/pull/37",
+              source: "created",
+            },
+          ]);
+
+          // Existing open cross-repo PR reports created: false.
+          nextStatus = "opened_existing";
+          const existing = yield* harness.call("pull_request_create", {
+            head: "fix/remote-only",
+            repository: "knowledge-base-rag/kb-rag-agent",
+            title: "Remote cross-repo PR",
+            body: "Opened remotely.",
+          });
+          expect(existing).toMatchObject({
+            host: "github.com",
+            repository: "knowledge-base-rag/kb-rag-agent",
+            number: 37,
+            headBranch: "fix/remote-only",
+            created: false,
+          });
+
+          // private: true rejection surfaces as PullRequestForgeError with local private-unsupported.
+          const privateError = yield* harness
+            .call("pull_request_create", {
+              head: "fix/remote-only",
+              repository: "knowledge-base-rag/kb-rag-agent",
+              title: "Private remote PR",
+              body: "Should fail.",
+              private: true,
+            })
+            .pipe(Effect.flip);
+          expect(privateError).toMatchObject({
+            _tag: "PullRequestForgeError",
+            local: "private-unsupported",
+          });
+          expect(privateError.message).toContain("Nothing was pushed");
+        }),
     );
 
     it.effect("opens a PR from the one repository inside a project folder that is not one", () =>
