@@ -926,7 +926,10 @@ describe("AcpSessionRuntime", () => {
       const listed = yield* runtime.listSessions();
       expect(listed.sessions.map((session) => session.sessionId)).toEqual(["mock-session-1"]);
 
-      const forked = yield* runtime.forkSession(started.sessionId);
+      const forked = yield* runtime.forkSession(started.sessionId, undefined, {
+        antigravity: { forkPoint: "turn-1" },
+        forkReason: "branch",
+      });
       expect(forked.sessionId).toBe("mock-session-1-fork");
       yield* runtime.prompt({ prompt: [{ type: "text", text: "on fork" }] });
 
@@ -958,7 +961,14 @@ describe("AcpSessionRuntime", () => {
             ?.payload,
         ).toMatchObject({
           additionalDirectories: ["/tmp/t3-attachments", "/tmp/t3-tracked"],
-          _meta: { negotiated: "0.0.0" },
+          _meta: {
+            negotiated: "0.0.0",
+            antigravity: {
+              eagerMcpServers: ["t3-code"],
+              ...(method === "session/fork" ? { forkPoint: "turn-1" } : {}),
+            },
+            ...(method === "session/fork" ? { forkReason: "branch" } : {}),
+          },
         });
       }
     }).pipe(
@@ -976,6 +986,7 @@ describe("AcpSessionRuntime", () => {
           extraRoots: ["/tmp/t3-tracked"],
           sessionMeta: (initializeResult) => ({
             negotiated: initializeResult.agentInfo?.version ?? "none",
+            antigravity: { eagerMcpServers: ["t3-code"] },
           }),
           cwd: process.cwd(),
           clientInfo: { name: "t3-test", version: "0.0.0" },

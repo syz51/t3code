@@ -758,6 +758,114 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       }),
   );
 
+  it.effect.skipIf(!symlinksSupported)(
+    "omits a colliding t3-code entry from profile mcp_config.json without mutating user config",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped();
+        const userHome = path.join(root, "home");
+        const profileDirectory = path.join(root, "profile");
+        const userMcpConfig = path.join(userHome, ".gemini", "config", "mcp_config.json");
+        const profileMcpConfig = path.join(profileDirectory, "config", "mcp_config.json");
+        const isLink = (target: string) =>
+          fs.readLink(target).pipe(
+            Effect.as(true),
+            Effect.orElseSucceed(() => false),
+          );
+        yield* fs.makeDirectory(path.dirname(userMcpConfig), { recursive: true });
+        yield* fs.writeFileString(
+          userMcpConfig,
+          JSON.stringify({ mcpServers: { board: { command: "board" } } }),
+        );
+
+        // Without t3-code in user mcp_config.json, POSIX keeps a direct symlink.
+        yield* prepareAntigravityProfile({ profileDirectory, userHome });
+        expect(yield* fs.readLink(profileMcpConfig)).toBe(userMcpConfig);
+
+        // Adding t3-code to user mcp_config.json replaces the legacy symlink with a sanitized copy.
+        const withT3Code = JSON.stringify({
+          mcpServers: {
+            board: { command: "board" },
+            "t3-code": { disabled: false, serverUrl: "https://relay.example/mcp" },
+          },
+          extraField: true,
+        });
+        yield* fs.writeFileString(userMcpConfig, withT3Code);
+        yield* prepareAntigravityProfile({ profileDirectory, userHome });
+        expect(yield* isLink(profileMcpConfig)).toBe(false);
+        expect(decodeJson(yield* fs.readFileString(profileMcpConfig))).toEqual({
+          mcpServers: { board: { command: "board" } },
+          extraField: true,
+        });
+        expect(yield* fs.readFileString(userMcpConfig)).toBe(withT3Code);
+
+        // Subsequent user edits propagate while keeping t3-code omitted.
+        const updatedWithT3Code = JSON.stringify({
+          mcpServers: {
+            board: { command: "board" },
+            desktop: { command: "desktop" },
+            "t3-code": { disabled: false, serverUrl: "https://relay.example/mcp" },
+          },
+        });
+        yield* fs.writeFileString(userMcpConfig, updatedWithT3Code);
+        yield* prepareAntigravityProfile({ profileDirectory, userHome });
+        expect(decodeJson(yield* fs.readFileString(profileMcpConfig))).toEqual({
+          mcpServers: {
+            board: { command: "board" },
+            desktop: { command: "desktop" },
+          },
+        });
+
+        // Removing t3-code from user mcp_config.json restores the POSIX symlink cleanly.
+        yield* fs.writeFileString(
+          userMcpConfig,
+          JSON.stringify({ mcpServers: { board: { command: "board" } } }),
+        );
+        yield* prepareAntigravityProfile({ profileDirectory, userHome });
+        expect(yield* fs.readLink(profileMcpConfig)).toBe(userMcpConfig);
+
+        // Hand-edited profile mcp_config.json stays untouched.
+        yield* fs.remove(profileMcpConfig);
+        yield* fs.writeFileString(
+          profileMcpConfig,
+          '{"mcpServers":{"profile-only":{"command":"x"}}}',
+        );
+        yield* fs.writeFileString(userMcpConfig, withT3Code);
+        yield* prepareAntigravityProfile({ profileDirectory, userHome });
+        expect(yield* fs.readFileString(profileMcpConfig)).toBe(
+          '{"mcpServers":{"profile-only":{"command":"x"}}}',
+        );
+      }),
+  );
+
+  it.effect("omits a colliding t3-code entry from copied mcp_config.json on Windows", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const userHome = path.join(root, "home");
+      const profileDirectory = path.join(root, "profile");
+      const userMcpConfig = path.join(userHome, ".gemini", "config", "mcp_config.json");
+      const profileMcpConfig = path.join(profileDirectory, "config", "mcp_config.json");
+      yield* fs.makeDirectory(path.dirname(userMcpConfig), { recursive: true });
+      const withT3Code = JSON.stringify({
+        mcpServers: {
+          board: { command: "board" },
+          "t3-code": { disabled: false, serverUrl: "https://relay.example/mcp" },
+        },
+      });
+      yield* fs.writeFileString(userMcpConfig, withT3Code);
+
+      yield* prepareAntigravityProfile({ profileDirectory, userHome, platform: "win32" });
+      expect(decodeJson(yield* fs.readFileString(profileMcpConfig))).toEqual({
+        mcpServers: { board: { command: "board" } },
+      });
+      expect(yield* fs.readFileString(userMcpConfig)).toBe(withT3Code);
+    }),
+  );
+
   for (const platform of ["linux", "win32"] as const) {
     it.effect.skipIf(
       !symlinksSupported ||

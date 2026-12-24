@@ -427,15 +427,38 @@ class AntigravitySkillLinkError extends Schema.TaggedError<AntigravitySkillLinkE
   }
 }
 
-const antigravityUserConfigFiles = [
-  ["AGENTS.md"],
-  ["GEMINI.md"],
-  ["config", "mcp_config.json"],
-] as const;
+const antigravityUserConfigFiles = [["AGENTS.md"], ["GEMINI.md"]] as const;
 
 const RuleCopiesJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.String));
 const decodeRuleCopies = Schema.decodeUnknownOption(RuleCopiesJson);
 const encodeRuleCopies = Schema.encodeSync(RuleCopiesJson);
+
+const UserMcpConfigJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
+const decodeUserMcpConfig = Schema.decodeUnknownOption(UserMcpConfigJson);
+const encodeUserMcpConfig = Schema.encodeSync(UserMcpConfigJson);
+
+// T3 injects its own authenticated per-session "t3-code" server; a global entry with the same
+// name makes agy rename the session server to `t3-code_<hash>`, breaking eager `mcp_t3-code_*`.
+const T3_CODE_MCP_SERVER_NAME = "t3-code";
+
+function omitCollidingT3CodeMcpServer(source: string): string | undefined {
+  const parsed = Option.getOrUndefined(decodeUserMcpConfig(source.replace(/^\uFEFF/, "")));
+  if (parsed === undefined) return undefined;
+  const mcpServers = parsed.mcpServers;
+  if (
+    typeof mcpServers !== "object" ||
+    mcpServers === null ||
+    Array.isArray(mcpServers) ||
+    !Object.hasOwn(mcpServers, T3_CODE_MCP_SERVER_NAME)
+  ) {
+    return undefined;
+  }
+  const { [T3_CODE_MCP_SERVER_NAME]: _omitted, ...remainingServers } = mcpServers as Record<
+    string,
+    unknown
+  >;
+  return `${encodeUserMcpConfig({ ...parsed, mcpServers: remainingServers })}\n`;
+}
 
 const isSymlink = (fs: FileSystem.FileSystem, filePath: string) =>
   fs.readLink(filePath).pipe(
@@ -573,7 +596,7 @@ const syncAntigravityUserSkillsConfig = Effect.fn("syncAntigravityUserSkillsConf
   },
 );
 
-/** Private GEMINI_HOME isolates credentials and hooks; link global rules, MCP servers and, as a fallback, skills from the real ~/.gemini. */
+/** Private GEMINI_HOME isolates credentials and hooks; link global rules and, as a fallback, skills from the real ~/.gemini. */
 const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(function* (input: {
   readonly profileDirectory: string;
   readonly userHome: string;
@@ -619,8 +642,8 @@ const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(functio
       }
       const existing = yield* fs.readLink(link).pipe(
         Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
-        // An empty folder or file is the harness's placeholder from a launch without the link
-        // (the CLI writes a 0-byte mcp_config.json). rmdir refuses a non-empty folder.
+        // An empty folder or file is the harness's placeholder from a launch without the link;
+        // rmdir refuses a non-empty folder.
         Effect.catch((error) =>
           Effect.tryPromise({
             try: async () => {
@@ -716,6 +739,149 @@ const copyAntigravityUserConfigFiles = Effect.fn("copyAntigravityUserConfigFiles
       );
   },
 );
+
+const syncAntigravityUserMcpConfig = Effect.fn("syncAntigravityUserMcpConfig")(function* (input: {
+  readonly profileDirectory: string;
+  readonly userHome: string;
+  readonly platform: NodeJS.Platform;
+}): Effect.fn.Return<void, never, FileSystem.FileSystem | Path.Path> {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const manifestKey = "config/mcp_config.json";
+  const manifestPath = path.join(input.profileDirectory, ".t3-rule-copies.json");
+  const profileMcpConfig = path.join(input.profileDirectory, "config", "mcp_config.json");
+  const userMcpConfig = path.join(input.userHome, ".gemini", "config", "mcp_config.json");
+  const readOptional = (file: string) =>
+    fs.readFileString(file).pipe(Effect.orElseSucceed((): string | undefined => undefined));
+
+  yield* Effect.gen(function* () {
+    const parentDir = path.dirname(profileMcpConfig);
+    if (yield* isSymlink(fs, parentDir)) return;
+
+    const manifestText = yield* readOptional(manifestPath);
+    const copies: Record<string, string> = {
+      ...Option.getOrElse(decodeRuleCopies(manifestText), () => ({})),
+    };
+    const previousCopy = copies[manifestKey];
+    const saveManifest = Effect.fnUntraced(function* () {
+      yield* writeFileStringAtomically({
+        filePath: manifestPath,
+        contents: encodeRuleCopies(copies),
+      });
+    });
+
+    const linkTarget = yield* fs.readLink(profileMcpConfig).pipe(
+      Effect.map((target): string | undefined => target),
+      Effect.orElseSucceed(() => undefined),
+    );
+    const isLegacyLink =
+      linkTarget !== undefined &&
+      path.resolve(parentDir, linkTarget) === path.resolve(userMcpConfig);
+    if (linkTarget !== undefined && !isLegacyLink) return;
+
+    const current = isLegacyLink
+      ? undefined
+      : yield* fs.readFileString(profileMcpConfig).pipe(
+          Effect.map((text): string | undefined => text),
+          Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
+        );
+
+    const source = yield* fs.readFileString(userMcpConfig).pipe(
+      Effect.map((text): string | undefined => text),
+      Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
+    );
+    if (source === undefined) {
+      if (current !== undefined && current !== "" && current !== previousCopy) {
+        if (previousCopy !== undefined) {
+          delete copies[manifestKey];
+          yield* saveManifest();
+        }
+        return;
+      }
+      if (isLegacyLink || (current !== undefined && current === previousCopy)) {
+        yield* fs
+          .remove(profileMcpConfig)
+          .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.void));
+      }
+      if (previousCopy !== undefined) {
+        delete copies[manifestKey];
+        yield* saveManifest();
+      }
+      return;
+    }
+
+    const sanitized = omitCollidingT3CodeMcpServer(source);
+    const shouldCopy = sanitized !== undefined || input.platform === "win32";
+    const desired = shouldCopy ? (sanitized ?? source) : undefined;
+    // Allow matching `desired` to self-heal if a prior run crashed before persisting the manifest.
+    if (
+      current !== undefined &&
+      current !== "" &&
+      current !== previousCopy &&
+      (desired === undefined || current !== desired)
+    ) {
+      if (previousCopy !== undefined) {
+        delete copies[manifestKey];
+        yield* saveManifest();
+      }
+      return;
+    }
+
+    if (desired !== undefined) {
+      yield* fs.makeDirectory(parentDir, { recursive: true });
+      if (isLegacyLink) {
+        // writeFileStringAtomically follows symlinks; rename directly to replace the link atomically.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const tempPath = yield* fs.makeTempFileScoped({
+              directory: parentDir,
+              prefix: "t3-mcp-config-",
+            });
+            yield* fs.writeFileString(tempPath, desired);
+            yield* fs.rename(tempPath, profileMcpConfig);
+          }),
+        );
+      } else if (current !== desired) {
+        yield* writeFileStringAtomically({ filePath: profileMcpConfig, contents: desired });
+      }
+      if (copies[manifestKey] !== desired) {
+        copies[manifestKey] = desired;
+        yield* saveManifest();
+      }
+      return;
+    }
+
+    if (!isLegacyLink) {
+      yield* fs.makeDirectory(parentDir, { recursive: true });
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const tempDir = yield* fs.makeTempDirectoryScoped({
+            directory: parentDir,
+            prefix: ".t3-mcp-config-link-",
+          });
+          const tempLink = path.join(tempDir, "mcp_config.json");
+          yield* Effect.tryPromise({
+            try: () => NodeFSP.symlink(userMcpConfig, tempLink, "file"),
+            catch: (cause) => new AntigravitySkillLinkError({ link: profileMcpConfig, cause }),
+          });
+          yield* fs.rename(tempLink, profileMcpConfig);
+        }),
+      );
+    }
+    if (previousCopy !== undefined) {
+      delete copies[manifestKey];
+      yield* saveManifest();
+    }
+  }).pipe(
+    Effect.catch((error) =>
+      Effect.logWarning("Antigravity user MCP configuration is not synced into the profile.", {
+        profileMcpConfig,
+        userMcpConfig,
+        error,
+      }),
+    ),
+  );
+});
 
 export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(function* (input: {
   readonly profileDirectory: string;
@@ -956,6 +1122,11 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
       clearLegacySkillsCopy: skillsSync !== "failed",
     });
   }
+  yield* syncAntigravityUserMcpConfig({
+    profileDirectory: geminiHome,
+    userHome,
+    platform,
+  });
   return profile;
 });
 

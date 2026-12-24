@@ -2363,6 +2363,36 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       : selected.filter((server) => !("type" in server) || server.type !== "http");
   };
 
+  const isJsonObject = (
+    value: Schema.Json | undefined,
+  ): value is { readonly [x: string]: Schema.Json } =>
+    typeof value === "object" && value !== null && !Array.isArray(value);
+
+  const mergeJsonObjects = (
+    base: { readonly [x: string]: Schema.Json },
+    override: { readonly [x: string]: Schema.Json },
+  ): { readonly [x: string]: Schema.Json } => {
+    const merged: Record<string, Schema.Json> = Object.create(null);
+    for (const [key, value] of Object.entries(base)) {
+      merged[key] = value;
+    }
+    for (const [key, value] of Object.entries(override)) {
+      const existing = Object.hasOwn(merged, key) ? merged[key] : undefined;
+      merged[key] =
+        isJsonObject(existing) && isJsonObject(value) ? mergeJsonObjects(existing, value) : value;
+    }
+    return { ...merged };
+  };
+
+  const mergeSessionMeta = (
+    base: EffectAcpSchema.NewSessionRequest["_meta"] | undefined,
+    override: EffectAcpSchema.ForkSessionRequest["_meta"] | undefined,
+  ): EffectAcpSchema.ForkSessionRequest["_meta"] | undefined => {
+    if (base == null) return override;
+    if (override == null) return base;
+    return mergeJsonObjects(base, override);
+  };
+
   const sessionSetupFields = (initializeResult: EffectAcpSchema.InitializeResponse) => {
     const meta = options.sessionMeta?.(initializeResult);
     const additionalDirectories = [
@@ -2795,12 +2825,14 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       start.pipe(
         Effect.tap(() => cancelLateSessionLoad),
         Effect.flatMap((started) => {
+          const setupFields = sessionSetupFields(started.initializeResult);
+          const mergedMeta = mergeSessionMeta(setupFields._meta, meta);
           const requestPayload = {
             sessionId,
             cwd: options.cwd,
-            ...sessionSetupFields(started.initializeResult),
+            ...setupFields,
             mcpServers: sessionMcpServers(started.initializeResult, activationOptions),
-            ...(meta === undefined ? {} : { _meta: meta }),
+            ...(mergedMeta === undefined ? {} : { _meta: mergedMeta }),
           } satisfies EffectAcpSchema.ForkSessionRequest;
           return runLoggedRequest(
             "session/fork",
