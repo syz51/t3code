@@ -42,6 +42,7 @@ import {
   type Caller,
   loadCaller,
   readCaller,
+  resolveThreadShell,
   unavailable,
 } from "./threadAccess.ts";
 
@@ -246,10 +247,10 @@ export const writesThreads = <P, A, E, R>(
         const caller = yield* writingCaller;
         for (const threadId of threads(params)) {
           if (threadId === undefined || threadId === caller.scope.thread?.threadId) continue;
-          const target = yield* caller.threads
-            .getThreadShell(threadId)
-            .pipe(Effect.mapError(unavailable));
-          if (target !== null && target.deletedAt === null) {
+          const target = yield* resolveThreadShell(caller.threads, threadId).pipe(
+            Effect.mapError(unavailable),
+          );
+          if (target !== null && target.id !== caller.scope.thread?.threadId) {
             yield* assertTargetWithinLimits(caller.limits, target, caller.scope.client);
             yield* assertSameLink(caller, target);
           }

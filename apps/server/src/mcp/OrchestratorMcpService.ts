@@ -167,7 +167,7 @@ import {
   MAX_WAIT_TIMEOUT_MS,
   assertTargetWithinLimits,
   launchCommandId,
-  readableDelegatedTaskId,
+  resolveThreadShell,
   threadNotFound,
   validateThreadWaitTimeoutMs,
 } from "./threadAccess.ts";
@@ -1868,10 +1868,10 @@ const make = Effect.gen(function* () {
     scope: McpInvocationScope,
     threadId: ThreadId,
   ) {
-    const shell = yield* threadManagement
-      .getThreadShell(threadId)
-      .pipe(Effect.mapError(threadManagementFailure));
-    if (shell === null || shell.deletedAt !== null) {
+    const shell = yield* resolveThreadShell(threadManagement, threadId).pipe(
+      Effect.mapError(threadManagementFailure),
+    );
+    if (shell === null) {
       return yield* threadNotFound(
         threadManagement,
         scope,
@@ -1881,7 +1881,7 @@ const make = Effect.gen(function* () {
     }
     // Keeps legacy import and project validation; callers read only the thread row.
     return yield* threadManagement
-      .getProjectThreadRecords({ projectId: shell.projectId, threadId }, [])
+      .getProjectThreadRecords({ projectId: shell.projectId, threadId: shell.id }, [])
       .pipe(Effect.mapError(threadManagementFailure));
   });
 
@@ -1974,17 +1974,10 @@ const make = Effect.gen(function* () {
     runLimit: number,
   ) {
     const { parent } = yield* loadCaller(scope, []);
-    const exactShell = yield* threadManagement
-      .getThreadShell(threadId)
-      .pipe(Effect.mapError(threadManagementFailure));
-    const candidate = exactShell === null ? readableDelegatedTaskId(threadId) : null;
-    const shell =
-      candidate === null
-        ? exactShell
-        : yield* threadManagement
-            .getThreadShell(candidate)
-            .pipe(Effect.mapError(threadManagementFailure));
-    if (shell === null || shell.deletedAt !== null) {
+    const shell = yield* resolveThreadShell(threadManagement, threadId).pipe(
+      Effect.mapError(threadManagementFailure),
+    );
+    if (shell === null) {
       return yield* threadNotFound(
         threadManagement,
         scope,
@@ -4510,6 +4503,7 @@ const make = Effect.gen(function* () {
     }),
     sendToThread: Effect.fn("OrchestratorMcpService.sendToThread")(function* (scope, input) {
       const { parent, limits, target } = yield* loadScopedThread(scope, input.threadId, ["runs"]);
+      const targetThreadId = target.thread.id;
       yield* assertLiveCallerForOtherThread(scope, parent, target);
       yield* assertTargetWithinLimits(limits, target.thread, scope.client);
       yield* assertSendableThread(target.thread, parent?.thread.id);
@@ -4529,7 +4523,7 @@ const make = Effect.gen(function* () {
             requestKey: key,
             operation: "thread-send",
           }),
-          threadId: input.threadId,
+          threadId: targetThreadId,
           ...(parent === undefined ? {} : { senderThreadId: parent.thread.id }),
           // A linked environment's agent has no thread here; the link names it.
           ...(parent === undefined && scope.client?.senderThread !== undefined
@@ -4553,7 +4547,7 @@ const make = Effect.gen(function* () {
                 ? failure("thread_not_sendable", error.message)
                 : failure(
                     "orchestration_error",
-                    `Unable to send to thread ${input.threadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                    `Unable to send to thread ${targetThreadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
                   ),
           ),
         );
@@ -4574,8 +4568,8 @@ const make = Effect.gen(function* () {
         );
       }
       return {
-        threadId: input.threadId,
-        link: threadLinkFor(scope, input.threadId, target.thread.title),
+        threadId: targetThreadId,
+        link: threadLinkFor(scope, targetThreadId, target.thread.title),
         messageId,
         runId: result.run.id,
         ...(result.run.delegatedTaskId === undefined ? {} : { taskId: result.run.delegatedTaskId }),
@@ -4586,6 +4580,7 @@ const make = Effect.gen(function* () {
     }),
     waitForThread: Effect.fn("OrchestratorMcpService.waitForThread")(function* (scope, input) {
       const { parent, target } = yield* loadScopedThread(scope, input.threadId, []);
+      const targetThreadId = target.thread.id;
       // Older linked peers send 50 s wait slices and treat invalid_request as terminal.
       const timeoutMs =
         scope.client?.linked === true
@@ -4594,7 +4589,7 @@ const make = Effect.gen(function* () {
       const result = yield* threadManagement
         .waitForThread({
           projectId: target.thread.projectId,
-          threadId: input.threadId,
+          threadId: targetThreadId,
           ...(input.runId === undefined ? {} : { runId: input.runId }),
           ...(scope.questionCursor !== undefined ? { questionCursor: scope.questionCursor } : {}),
           timeoutMs,
@@ -4618,14 +4613,14 @@ const make = Effect.gen(function* () {
             task.id === taskId &&
             task.origin === "app_owned" &&
             task.threadId === parent.thread.id &&
-            task.childThreadId === input.threadId &&
+            task.childThreadId === targetThreadId &&
             task.completionDelivery?.state !== "disposed" &&
             (result.run?.delegatedTaskId !== undefined || task.result === null),
         );
       // A child waiting on a question or approval needs an answer, not a wake.
       const childRequests = ownedTask
         ? (yield* threadManagement
-            .getThreadRecords(input.threadId, ["runtimeRequests"])
+            .getThreadRecords(targetThreadId, ["runtimeRequests"])
             .pipe(Effect.mapError(threadManagementFailure))).runtimeRequests
         : [];
       const wakesCaller =
@@ -4634,7 +4629,7 @@ const make = Effect.gen(function* () {
           (request) => request.status === "pending" && request.responseCapability.type === "live",
         );
       return {
-        threadId: input.threadId,
+        threadId: targetThreadId,
         runId: result.run?.id ?? null,
         status,
         ...(result.pendingQuestionRequestIds === undefined
@@ -4652,6 +4647,7 @@ const make = Effect.gen(function* () {
     }),
     interruptThread: Effect.fn("OrchestratorMcpService.interruptThread")(function* (scope, input) {
       const { parent, limits, target } = yield* loadScopedThread(scope, input.threadId, ["runs"]);
+      const targetThreadId = target.thread.id;
       yield* assertLiveCallerForOtherThread(scope, parent, target);
       yield* assertTargetWithinLimits(limits, target.thread, scope.client);
       const key = yield* requestKey(input.clientRequestId);
@@ -4663,12 +4659,12 @@ const make = Effect.gen(function* () {
         // The cause goes to the log; the caller learns only that the stop failed.
         const stopFailed = (error: unknown) =>
           Effect.logWarning("orchestrator-mcp.thread-stop-failed", {
-            threadId: input.threadId,
+            threadId: targetThreadId,
             error,
           }).pipe(
             Effect.andThen(
               Effect.fail(
-                failure("orchestration_error", `Unable to stop thread ${input.threadId}.`),
+                failure("orchestration_error", `Unable to stop thread ${targetThreadId}.`),
               ),
             ),
           );
@@ -4677,14 +4673,14 @@ const make = Effect.gen(function* () {
           const stopped = yield* threadManagement.dispatch({
             type: "thread.stop",
             commandId,
-            threadId: input.threadId,
+            threadId: targetThreadId,
             // Descendants are stopped below, under the same mode limit, not by the orchestrator.
             stopDelegatedTasks: false,
             reason,
           });
           // A retry with the same clientRequestId repeats only the stops that failed.
           yield* threadManagement.stopDelegatedTasks({
-            threadId: input.threadId,
+            threadId: targetThreadId,
             commandId,
             reason,
           });
@@ -4718,7 +4714,7 @@ const make = Effect.gen(function* () {
               event.payload.providerTurnId !== null),
         )?.event.runId;
         return {
-          threadId: input.threadId,
+          threadId: targetThreadId,
           runId: interrupted ?? null,
           status: interrupted === undefined ? "no_active_run" : "interrupt_requested",
         } satisfies OrchestratorMcpThreadInterruptResult;
@@ -4731,7 +4727,7 @@ const make = Effect.gen(function* () {
             requestKey: key,
             operation: "thread-interrupt",
           }),
-          threadId: input.threadId,
+          threadId: targetThreadId,
           ...(input.runId === undefined ? {} : { runId: input.runId }),
           reason: agentStopReason(input.reason),
         })
@@ -4741,19 +4737,19 @@ const make = Effect.gen(function* () {
               ? threadManagementFailure(error)
               : failure(
                   "orchestration_error",
-                  `Unable to interrupt thread ${input.threadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                  `Unable to interrupt thread ${targetThreadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
                 ),
           ),
         );
       if (result.type === "no_active_run") {
         return {
-          threadId: input.threadId,
+          threadId: targetThreadId,
           runId: null,
           status: "no_active_run",
         } satisfies OrchestratorMcpThreadInterruptResult;
       }
       return {
-        threadId: input.threadId,
+        threadId: targetThreadId,
         runId: result.run.id,
         status: result.type === "already_terminal" ? result.run.status : "interrupt_requested",
       } satisfies OrchestratorMcpThreadInterruptResult;
@@ -4766,7 +4762,7 @@ const make = Effect.gen(function* () {
       yield* assertTargetWithinLimits(limits, target.thread, scope.client);
       const refused = yield* Ref.make<DispatchModeRefusal | undefined>(undefined);
       return yield* threadManagement
-        .forceStopThread({ threadId: input.threadId, runId: input.runId })
+        .forceStopThread({ threadId: target.thread.id, runId: input.runId })
         .pipe(
           Effect.provideService(DispatchModeLimit, { ...limits, refused }),
           Effect.catch((error) =>

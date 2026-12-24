@@ -276,19 +276,20 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           const commandId = yield* newCommandId();
           if (input.action === "merge_back") {
             const targetThreadId = yield* required(input.targetThreadId, "targetThreadId");
-            yield* readThread(targetThreadId);
+            const { projection: targetProjection } = yield* readThread(targetThreadId);
+            const resolvedTargetThreadId = targetProjection.thread.id;
             const result = yield* threads
               .dispatch({
                 type: "thread.merge_back",
                 commandId,
                 sourceThreadId: projection.thread.id,
-                targetThreadId,
+                targetThreadId: resolvedTargetThreadId,
                 sourcePoint,
                 createdBy: "agent",
                 creationSource: "mcp",
               })
               .pipe(Effect.mapError(dispatchFailure));
-            return { sequence: result.sequence, targetThreadId };
+            return { sequence: result.sequence, targetThreadId: resolvedTargetThreadId };
           }
           const targetThreadId = ThreadId.make(`${commandId}:fork`);
           const title = firstLineTitle(input.title);

@@ -4933,6 +4933,176 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService thread lookup", (it) => {
       ),
     ),
   );
+
+  it.effect(
+    "resolves decoded delegated-task ids (with and without thread: prefix) and bare uuids across read, send, and wait",
+    () =>
+      Effect.gen(function* () {
+        const commandKey = `command:mcp:${bareId}:delegate-task:1`;
+        const encoded = ThreadId.make(`thread:delegated-task:${encodeURIComponent(commandKey)}`);
+        const decodedWithPrefix = ThreadId.make(`thread:delegated-task:${commandKey}`);
+        const decodedWithoutPrefix = ThreadId.make(`delegated-task:${commandKey}`);
+        const mcpUuid = ThreadId.make("9a3f1f2b-4c5d-4e6f-8a7b-1c2d3e4f5a6b");
+        const mcpThreadId = ThreadId.make(`mcp:${mcpUuid}`);
+        const scheduledUuid = ThreadId.make("1f2e3d4c-5b6a-4789-9abc-def012345678");
+        const scheduledThreadId = ThreadId.make(
+          `thread:project:${encodeURIComponent("mcp:proj-sched")}:${scheduledUuid}`,
+        );
+
+        const shells = new Map<ThreadId, OrchestrationV2ThreadShell>([
+          [encoded, liveThreadShell(encoded)],
+          [mcpThreadId, liveThreadShell(mcpThreadId)],
+          [scheduledThreadId, liveThreadShell(scheduledThreadId)],
+        ]);
+        const sentTo: Array<ThreadId> = [];
+        const waitedOn: Array<ThreadId> = [];
+        const timelineIds: Array<ThreadId> = [];
+        const serviceLayer = layerOrchestratorMcp({
+          wrapThreads: (real) =>
+            ThreadManagementService.ThreadManagementService.of({
+              ...real,
+              getThreadShell: (threadId) => Effect.succeed(shells.get(threadId) ?? null),
+              listActiveShellIndex: () =>
+                Effect.succeed(
+                  [...shells.values()].map((shell) => ({
+                    id: shell.id,
+                    projectId: shell.projectId,
+                    lineage: shell.lineage,
+                    settledOverride: shell.settledOverride,
+                    settledAt: shell.settledAt,
+                    pinnedAt: null,
+                    pinOrderKey: null,
+                    snoozedUntil: null,
+                    mayBeLive: false,
+                    hasRemoteTasks: false,
+                  })),
+                ),
+              getProjectThreadRecords: ({ threadId }) => {
+                const shell = shells.get(threadId);
+                return shell === undefined
+                  ? Effect.fail(
+                      new ThreadManagementService.ThreadManagementThreadNotFoundError({
+                        projectId: ProjectId.make("project:mcp-test"),
+                        threadId,
+                      }),
+                    )
+                  : Effect.succeed(idleThreadProjection(shell));
+              },
+              getRunCount: () => Effect.succeed(0),
+              getTimelinePage: (threadId) => {
+                timelineIds.push(threadId);
+                return Effect.succeed({
+                  items: [],
+                  totalItems: 0,
+                  hasMore: false,
+                  hasEarlier: false,
+                });
+              },
+              sendToThread: (input) => {
+                sentTo.push(input.threadId);
+                return Effect.succeed({
+                  dispatch: { sequence: 1, storedEvents: [] },
+                  message: makeMessage({
+                    id: input.messageId,
+                    threadId: input.threadId,
+                    text: input.text,
+                  }),
+                  run: makeRun({ id: RunId.make("run:sent"), threadId: input.threadId }),
+                  turnItem: null,
+                  delivery: "started",
+                });
+              },
+              waitForThread: (input) => {
+                waitedOn.push(input.threadId);
+                return Effect.succeed({
+                  threadId: input.threadId,
+                  run: null,
+                  timedOut: false,
+                });
+              },
+            }),
+        });
+
+        yield* Effect.gen(function* () {
+          const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+
+          for (const alias of [decodedWithPrefix, decodedWithoutPrefix]) {
+            const read = yield* mcp.readThread(client, { threadId: alias });
+            assert.equal(read.thread.threadId, encoded);
+
+            const sent = yield* mcp.sendToThread(client, { threadId: alias, message: "follow up" });
+            assert.equal(sent.threadId, encoded);
+            assert.include(sent.link, encoded);
+
+            const waited = yield* mcp.waitForThread(client, { threadId: alias });
+            assert.equal(waited.threadId, encoded);
+          }
+
+          assert.deepStrictEqual(timelineIds, [encoded, encoded]);
+          assert.deepStrictEqual(sentTo, [encoded, encoded]);
+          assert.deepStrictEqual(waitedOn, [encoded, encoded]);
+
+          const readMcp = yield* mcp.readThread(client, { threadId: mcpUuid });
+          assert.equal(readMcp.thread.threadId, mcpThreadId);
+
+          const readScheduled = yield* mcp.readThread(client, { threadId: scheduledUuid });
+          assert.equal(readScheduled.thread.threadId, scheduledThreadId);
+
+          const sendScheduled = yield* mcp.sendToThread(client, {
+            threadId: scheduledUuid,
+            message: "ping",
+          });
+          assert.equal(sendScheduled.threadId, scheduledThreadId);
+
+          const partial = ThreadId.make(
+            `thread:delegated-task:command%3Amcp:${bareId}:delegate-task:1`,
+          );
+          const partialMiss = yield* mcp
+            .readThread(client, { threadId: partial })
+            .pipe(Effect.flip);
+          assert.equal(partialMiss.code, "thread_not_found");
+          assert.include(partialMiss.message, "thread:delegated-task:<encodedCommandId>");
+          assert.include(partialMiss.message, "t3-thread://v2/<environmentId>/<threadId>");
+
+          const missingSend = yield* mcp
+            .sendToThread(client, {
+              threadId: ThreadId.make("delegated-task:command:mcp:missing:delegate-task:9"),
+              message: "hello",
+            })
+            .pipe(Effect.flip);
+          assert.equal(missingSend.code, "thread_not_found");
+          assert.include(missingSend.message, "thread:delegated-task:<encodedCommandId>");
+          assert.include(missingSend.message, "t3-thread://v2/<environmentId>/<threadId>");
+        }).pipe(Effect.provide(serviceLayer));
+
+        // A deleted exact match must not silently fall back to an encoded alias.
+        const deletedRaw = {
+          ...liveThreadShell(decodedWithPrefix),
+          deletedAt: DateTime.makeUnsafe("2026-10-05T00:00:00Z"),
+        };
+        const deletedLayer = layerOrchestratorMcp({
+          wrapThreads: (real) =>
+            ThreadManagementService.ThreadManagementService.of({
+              ...real,
+              getThreadShell: (threadId) =>
+                Effect.succeed(
+                  threadId === decodedWithPrefix
+                    ? deletedRaw
+                    : threadId === encoded
+                      ? liveThreadShell(encoded)
+                      : null,
+                ),
+            }),
+        });
+        yield* Effect.gen(function* () {
+          const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const error = yield* mcp
+            .sendToThread(client, { threadId: decodedWithPrefix, message: "nope" })
+            .pipe(Effect.flip);
+          assert.equal(error.code, "thread_not_found");
+        }).pipe(Effect.provide(deletedLayer));
+      }),
+  );
 });
 
 it.layer(layerMcpSupportBase)("OrchestratorMcpService thread list", (it) => {
