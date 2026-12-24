@@ -10,6 +10,8 @@ import {
   extractAntigravityUserInputQuestion,
   antigravityApprovalOptions,
   antigravityApprovalPresentation,
+  antigravityCommandOutlivesPrompt,
+  antigravityOutlivingToolDescription,
   antigravitySubagentOutput,
   antigravityToolOutlivesPrompt,
   classifyAntigravitySubagentToolCall,
@@ -813,13 +815,13 @@ describe("Antigravity tool results", () => {
   );
 
   it.each([
-    { name: "a command", update: commandStarted.update, outlives: true },
+    { name: "a command", update: commandStarted.update, outlives: true, isCommand: true },
     {
       name: "a daemon",
       update: { ...commandStarted.update, rawInput: { CommandLine: "serve", IsDaemon: true } },
       outlives: false,
+      isCommand: false,
     },
-    // agy 1.5.13 keeps this call in progress until the wake fires.
     {
       name: "a scheduled wake",
       update: {
@@ -831,6 +833,77 @@ describe("Antigravity tool results", () => {
         rawInput: { DurationSeconds: 30, Prompt: "Reply only with the word DONE." },
       },
       outlives: true,
+      isCommand: false,
+      description: "Scheduled wakeup",
+    },
+    {
+      name: "a running scheduled wake",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_schedule_running",
+        status: "in_progress",
+        kind: "other",
+        title: "Running schedule",
+        rawInput: { DurationSeconds: 180, Prompt: "Check CI." },
+      },
+      outlives: true,
+      isCommand: false,
+      description: "Scheduled wakeup",
+    },
+    {
+      name: "a permission-prompted scheduled wake",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_schedule_prompt",
+        status: "in_progress",
+        kind: "other",
+        title: "Run schedule?",
+        rawInput: { DurationSeconds: 180, Prompt: "Check CI." },
+      },
+      outlives: true,
+      isCommand: false,
+      description: "Scheduled wakeup",
+    },
+    {
+      name: "a non-daemon recurring schedule",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_schedule_cron",
+        status: "in_progress",
+        kind: "other",
+        title: "Run schedule",
+        rawInput: { CronExpression: "*/5 * * * *", Prompt: "Check status." },
+      },
+      outlives: true,
+      isCommand: false,
+      description: "Scheduled job (*/5 * * * *)",
+    },
+    {
+      name: "a daemon recurring schedule",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_schedule_daemon",
+        status: "in_progress",
+        kind: "other",
+        title: "Run schedule",
+        rawInput: { CronExpression: "*/5 * * * *", IsDaemon: true, Prompt: "Standing poll." },
+      },
+      outlives: false,
+      isCommand: false,
+    },
+    {
+      name: "an MCP tool titled Run schedule",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_schedule_mcp",
+        status: "in_progress",
+        kind: "other",
+        title: "Run schedule",
+        rawInput: { DurationSeconds: 30, Prompt: "Not native." },
+        _meta: { is_mcp_tool_call: true },
+      },
+      outlives: false,
+      isCommand: false,
     },
     {
       name: "another native tool",
@@ -843,16 +916,20 @@ describe("Antigravity tool results", () => {
         rawInput: { DirectoryPath: "/workspace" },
       },
       outlives: false,
+      isCommand: false,
     },
   ] satisfies ReadonlyArray<{
     name: string;
     update: EffectAcpSchema.SessionNotification["update"];
     outlives: boolean;
-  }>)("knows whether $name outlives the prompt", ({ update, outlives }) => {
+    isCommand: boolean;
+    description?: string;
+  }>)("knows whether $name outlives the prompt", ({ update, outlives, isCommand, description }) => {
     const event = parseToolUpdate({ sessionId: "session-1", update });
-    expect(antigravityToolOutlivesPrompt(normalizeAntigravityToolCall(event.toolCall))).toBe(
-      outlives,
-    );
+    const normalized = normalizeAntigravityToolCall(event.toolCall);
+    expect(antigravityToolOutlivesPrompt(normalized)).toBe(outlives);
+    expect(antigravityCommandOutlivesPrompt(normalized)).toBe(isCommand);
+    expect(antigravityOutlivingToolDescription(normalized)).toBe(description);
   });
 
   it("removes inline images while preserving valid tool content and the local image path", () => {

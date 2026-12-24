@@ -4036,6 +4036,188 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
     }).pipe(Effect.provide(layerSession)),
   );
 
+  it.effect(
+    "detaches an active schedule timer into pendingBackgroundTasks past the command hold and wakes when it fires",
+    () =>
+      Effect.gen(function* () {
+        const profile = yield* makeAgyProfile("t3-agy-schedule-detach-");
+        const followUpUsageSent = yield* Deferred.make<void>();
+        const scheduleCall = {
+          toolCallId: "call_schedule_timer",
+          kind: "other",
+          title: "Run schedule",
+          rawInput: { DurationSeconds: 2100, Prompt: "Check CI run status." },
+        } as const;
+        const agy = yield* openRunningCommand(
+          {},
+          {
+            profileDirectory: profile.dir,
+            agentVersion: "1.6.4",
+            holdsFirstPrompt: true,
+            skipInitialUsage: true,
+            initialToolCalls: [
+              {
+                sessionUpdate: "tool_call",
+                ...scheduleCall,
+                status: "in_progress",
+              },
+            ],
+            onFollowUpPrompt: ({ send }) =>
+              Effect.gen(function* () {
+                yield* send(u.msg("Timer is still waiting."));
+                yield* profile.writePlannerStep(1, { status: 3 });
+                yield* send(AGY_USAGE);
+                yield* Deferred.succeed(followUpUsageSent, undefined);
+                return undefined;
+              }),
+          },
+        );
+        const expectedTask = [
+          {
+            taskId: scheduleCall.toolCallId,
+            kind: "background_task" as const,
+            description: "Scheduled wakeup",
+            awaited: true as const,
+          },
+        ];
+
+        const turn1 = yield* agy.thread.startTurn("schedule check");
+        yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) => e.turnItem.type === "assistant_message",
+        );
+        const origSchedule = agy.harness
+          .turnItems(turn1)
+          .find((i) => i.nativeItemRef?.nativeId === scheduleCall.toolCallId);
+        assert.isDefined(origSchedule);
+        yield* profile.writePlannerStep(0, { status: 3 });
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("11 seconds");
+
+        assert.equal((yield* turn1.awaitTerminal()).status, "completed");
+        assert.equal(agy.controller().cancels(), 0);
+        assert.isTrue(yield* Deferred.isDone(agy.prompts[0]!.released!));
+        assert.equal(
+          agy.harness.turnItems(turn1).find((i) => i.id === origSchedule!.id)?.status,
+          "running",
+        );
+        assert.deepEqual(
+          agy.harness.eventsOf("provider_thread.updated").at(-1)?.providerThread
+            .pendingBackgroundTasks,
+          expectedTask,
+        );
+        assert.isTrue(yield* agy.harness.session.hasPendingBackgroundWork!);
+
+        // Unlike a silent shell command, a scheduled timer must remain pending past the 30m hold.
+        yield* TestClock.adjust("35 minutes");
+        yield* Effect.yieldNow;
+        assert.deepEqual(
+          agy.harness.eventsOf("provider_thread.updated").at(-1)?.providerThread
+            .pendingBackgroundTasks,
+          expectedTask,
+        );
+        assert.isTrue(yield* agy.harness.session.hasPendingBackgroundWork!);
+
+        const turn2 = yield* agy.thread.startTurn("status?");
+        yield* Deferred.await(followUpUsageSent);
+        yield* TestClock.adjust("5 seconds");
+        // An in-progress update on Turn 1's detached timer must not abort Turn 2's retirement.
+        yield* agy.send({
+          sessionUpdate: "tool_call_update",
+          ...scheduleCall,
+          status: "in_progress",
+        });
+        yield* TestClock.adjust("6 seconds");
+        assert.equal((yield* turn2.awaitTerminal()).status, "completed");
+        assert.equal(agy.spawnCount(), 1);
+        assert.deepEqual(
+          agy.harness.eventsOf("provider_thread.updated").at(-1)?.providerThread
+            .pendingBackgroundTasks,
+          expectedTask,
+        );
+
+        yield* agy.send({
+          sessionUpdate: "tool_call_update",
+          ...scheduleCall,
+          status: "completed",
+        });
+        const completedSchedule = yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) =>
+            e.turnItem.nativeItemRef?.nativeId === scheduleCall.toolCallId &&
+            e.turnItem.status === "completed",
+        );
+        assert.equal(completedSchedule.turnItem.id, origSchedule!.id);
+        assert.lengthOf(agy.offers, 1);
+
+        yield* agy.offers[0]!.dispatchIfCurrent!(Effect.void);
+        const updatesBeforeWake = new Set(agy.harness.eventsOf("provider_thread.updated"));
+        const wake = yield* agy.thread.startTurn("wake", agy.continuation);
+        const wakeStartUpdate = yield* agy.harness.awaitEventOf(
+          "provider_thread.updated",
+          (e) => e.providerThread.status === "active" && !updatesBeforeWake.has(e),
+        );
+        assert.deepEqual(wakeStartUpdate.providerThread.pendingBackgroundTasks ?? [], []);
+
+        yield* TestClock.adjust("8 seconds");
+        yield* agy.send(u.msg("TIMER_FIRED_OK"));
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("3 seconds");
+        assert.equal((yield* wake.awaitTerminal()).status, "completed");
+        assert.include(agy.harness.assistantText(wake), "TIMER_FIRED_OK");
+        assert.deepEqual(
+          agy.harness.eventsOf("provider_thread.updated").at(-1)?.providerThread
+            .pendingBackgroundTasks,
+          [],
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "holds a settled turn open for a permission-prompted schedule call until the timer fires",
+    () =>
+      Effect.gen(function* () {
+        const scheduleCall = {
+          toolCallId: "call_schedule_prompted",
+          kind: "other",
+          title: "Run schedule?",
+          rawInput: { DurationSeconds: 180, Prompt: "Check deploy." },
+        } as const;
+        const agy = yield* openRunningCommand(
+          {},
+          {
+            agentVersion: "1.6.4",
+            initialToolCalls: [
+              {
+                sessionUpdate: "tool_call",
+                ...scheduleCall,
+                status: "in_progress",
+              },
+            ],
+          },
+        );
+        const turn = yield* agy.thread.startTurn("deploy and wait");
+        yield* agy.awaitPromptSettled();
+
+        // Settled prompt stays open even past the 30-minute command hold.
+        yield* TestClock.adjust("35 minutes");
+        yield* Effect.yieldNow;
+        assert.lengthOf(agy.harness.eventsOf("turn.terminal"), 0);
+
+        yield* agy.send({
+          sessionUpdate: "tool_call_update",
+          ...scheduleCall,
+          status: "completed",
+        });
+        yield* TestClock.adjust("8 seconds");
+        yield* agy.send(u.msg("Deploy verified."));
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("3 seconds");
+        assert.equal((yield* turn.awaitTerminal()).status, "completed");
+        assert.include(agy.harness.assistantText(turn), "Deploy verified.");
+      }).pipe(Effect.provide(layerSession)),
+  );
+
   // regression: #60043 a command started by a wake must survive a follow-up after the wake's hold expires
   it.effect(
     "keeps agy running for a wake's command after its hold expires and a follow-up ends",

@@ -836,6 +836,7 @@ export interface AcpAdapterFlavor {
    * tool ends. With `deferFinalizeForBackgroundWork`, the turn stays open until then.
    */
   readonly toolOutlivesPrompt?: (toolCall: AcpToolCallState) => boolean;
+  readonly describeOutlivingTool?: (toolCall: AcpToolCallState) => string | undefined;
   /**
    * Finalize a settled turn held only by running commands once the session has been silent for
    * `timeout`, so a command that never reports back cannot leave the thread in Working forever.
@@ -3599,9 +3600,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         const unassignedEndedDetachedAwaitedIds = yield* Ref.make<ReadonlySet<string>>(new Set());
         // Ended detached awaited command ids owned by the currently offered continuation wake.
         const activeContinuationEndedAwaitedIds = yield* Ref.make<ReadonlySet<string>>(new Set());
-        const isDetachableOpenPromptCommand = (tool: AcpToolCallState) =>
+        const isDetachableOpenPromptTool = (tool: AcpToolCallState) =>
           toolStatus(tool.status) === "running" &&
-          flavor.postSettleCommandHold?.isCommand(tool) === true;
+          (flavor.postSettleCommandHold?.isCommand(tool) === true ||
+            flavor.toolOutlivesPrompt?.(tool) === true);
         const hasRunningDetachedOutlivingCommands = Effect.fnUntraced(function* (
           sessionId: string | null,
           options?: { readonly excludeHoldExpired?: boolean },
@@ -3631,10 +3633,16 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             const status = toolStatus(tool.status);
             if (status !== "pending" && status !== "running") return;
             seen.add(toolCallId);
-            const description = tool.command?.trim() || tool.title?.trim() || undefined;
+            const isCommand =
+              flavor.postSettleCommandHold !== undefined
+                ? flavor.postSettleCommandHold.isCommand(tool)
+                : tool.kind === "execute";
+            const description = isCommand
+              ? tool.command?.trim() || tool.title?.trim() || undefined
+              : flavor.describeOutlivingTool?.(tool)?.trim() || tool.title?.trim() || undefined;
             tasks.push({
               taskId: toolCallId,
-              kind: "command",
+              kind: isCommand ? "command" : "background_task",
               ...(description === undefined ? {} : { description }),
               awaited: true,
             });
@@ -8538,13 +8546,14 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               } else if (acpRootSessionUpdateIngestsOutput(notification)) {
                 const isRunningCommandProgress =
                   !context.replyOpen &&
-                  flavor.postSettleCommandHold !== undefined &&
+                  (flavor.postSettleCommandHold !== undefined ||
+                    flavor.toolOutlivesPrompt !== undefined) &&
                   flavor.steersWithPrompt !== undefined &&
                   update.sessionUpdate === "tool_call_update" &&
                   (update.status === undefined || update.status === "in_progress") &&
                   (() => {
                     const existing = context.tools.get(update.toolCallId);
-                    return existing !== undefined && isDetachableOpenPromptCommand(existing);
+                    return existing !== undefined && isDetachableOpenPromptTool(existing);
                   })();
                 if (!isRunningCommandProgress) {
                   context.replyOpen = true;
@@ -9966,13 +9975,21 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               const isSilentBackgroundCommandProgress =
                 currentTurn !== null &&
                 !currentTurn.replyOpen &&
-                flavor.postSettleCommandHold !== undefined &&
+                (flavor.postSettleCommandHold !== undefined ||
+                  flavor.toolOutlivesPrompt !== undefined) &&
                 flavor.steersWithPrompt !== undefined &&
                 update.sessionUpdate === "tool_call_update" &&
                 (update.status === undefined || update.status === "in_progress") &&
                 (() => {
-                  const existing = currentTurn.tools.get(update.toolCallId);
-                  return existing !== undefined && isDetachableOpenPromptCommand(existing);
+                  const detachedOwner = Ref.getUnsafe(detachedUnawaitedTools).get(
+                    update.toolCallId,
+                  );
+                  const existing =
+                    currentTurn.tools.get(update.toolCallId) ??
+                    (detachedOwner?.nativeThreadId === currentTurn.nativeThreadId
+                      ? detachedOwner.tools.get(update.toolCallId)
+                      : undefined);
+                  return existing !== undefined && isDetachableOpenPromptTool(existing);
                 })();
               if (!isSilentBackgroundCommandProgress) {
                 promptActivitySeq += 1;
@@ -12004,10 +12021,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           yield* options.testHooks?.onDeferredFinalizeScheduled?.(debounce) ?? Effect.void;
         });
 
-        const canDetachOpenPromptCommands =
-          flavor.postSettleCommandHold !== undefined && steersWithPrompt;
-        const ignoreDetachableCommand = canDetachOpenPromptCommands
-          ? isDetachableOpenPromptCommand
+        const canDetachOpenPromptTools =
+          (flavor.postSettleCommandHold !== undefined || flavor.toolOutlivesPrompt !== undefined) &&
+          steersWithPrompt;
+        const ignoreDetachableTool = canDetachOpenPromptTools
+          ? isDetachableOpenPromptTool
           : undefined;
 
         // agy keeps a detached command's stdin open, so one that reads stdin never exits. Stop
@@ -12126,10 +12144,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 if (checkPromptOutcome === undefined) return "skipped" as const;
                 yield* reconcileOutlivingSubagents(context);
                 if (!stillCurrent()) return "skipped" as const;
-                if (hasDeferredBackgroundWork(context, ignoreDetachableCommand)) {
+                if (hasDeferredBackgroundWork(context, ignoreDetachableTool)) {
                   return "skipped" as const;
                 }
-                if (yield* promptInactivityPaused(context, ignoreDetachableCommand)) {
+                if (yield* promptInactivityPaused(context, ignoreDetachableTool)) {
                   return "skipped" as const;
                 }
                 const recorded = yield* checkPromptOutcome(
@@ -12158,22 +12176,26 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 if (!stillCurrent() || (yield* Deferred.isDone(context.promptWireSettled))) {
                   return "skipped" as const;
                 }
-                if (yield* promptInactivityPaused(context, ignoreDetachableCommand)) {
+                if (yield* promptInactivityPaused(context, ignoreDetachableTool)) {
                   return "skipped" as const;
                 }
-                const detachableCommands = canDetachOpenPromptCommands
-                  ? [...context.tools.values()].filter(isDetachableOpenPromptCommand)
+                const detachableTools = canDetachOpenPromptTools
+                  ? [...context.tools.values()].filter(isDetachableOpenPromptTool)
                   : [];
-                const hasPriorDetachedCommands =
-                  canDetachOpenPromptCommands &&
+                const hasPriorDetachedTools =
+                  canDetachOpenPromptTools &&
                   (yield* hasRunningDetachedOutlivingCommands(context.nativeThreadId));
-                if (detachableCommands.length > 0 || hasPriorDetachedCommands) {
+                if (detachableTools.length > 0 || hasPriorDetachedTools) {
                   context.unsettledReplyVerifyFiber = undefined;
-                  if (detachableCommands.length > 0) {
+                  if (detachableTools.length > 0) {
                     const newlyAwaited: Array<string> = [];
-                    for (const tool of detachableCommands) {
+                    const newlyAwaitedCommands: Array<string> = [];
+                    for (const tool of detachableTools) {
                       if (!context.unawaitedToolCallIds.has(tool.toolCallId)) {
                         newlyAwaited.push(tool.toolCallId);
+                        if (flavor.postSettleCommandHold?.isCommand(tool) === true) {
+                          newlyAwaitedCommands.push(tool.toolCallId);
+                        }
                         context.unawaitedToolCallIds.add(tool.toolCallId);
                       }
                     }
@@ -12184,9 +12206,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                         for (const toolCallId of newlyAwaited) next.set(toolCallId, awaitedAt);
                         return next;
                       });
-                      yield* releaseSilentDetachedAwaitedCommands(newlyAwaited).pipe(
-                        Effect.forkIn(sessionScope),
-                      );
+                      if (newlyAwaitedCommands.length > 0) {
+                        yield* releaseSilentDetachedAwaitedCommands(newlyAwaitedCommands).pipe(
+                          Effect.forkIn(sessionScope),
+                        );
+                      }
                     }
                   }
                   // Keep agy and its running commands alive; releasing foregroundIdle lets
@@ -12244,8 +12268,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             return;
           }
           if (yield* Deferred.isDone(context.promptWireSettled)) return;
-          if (hasDeferredBackgroundWork(context, ignoreDetachableCommand)) return;
-          if (yield* promptInactivityPaused(context, ignoreDetachableCommand)) return;
+          if (hasDeferredBackgroundWork(context, ignoreDetachableTool)) return;
+          if (yield* promptInactivityPaused(context, ignoreDetachableTool)) return;
           const verifyGeneration = context.unsettledReplyVerifyGeneration;
           const runtimeGeneration = yield* Ref.get(runtimeCallbackGeneration);
           const dispatched = context.promptDispatched;
