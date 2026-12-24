@@ -751,6 +751,68 @@ it.effect("takes a link as a transfer's target only in the environment the call 
   }).pipe(Effect.provide(layerRecordingTools(calls, forwarded)));
 });
 
+it.effect("accepts bare v1 and v2 thread links in threadId and targetThreadId", () => {
+  const calls: Array<unknown> = [];
+  const forwarded: Array<unknown> = [];
+  return Effect.gen(function* () {
+    const threadId = "thread-bare-links";
+    const bareV1 = `t3-thread://v1/${threadId}`;
+    const bareLocalV2 = `t3-thread://v2/${environmentId}/${threadId}`;
+    const bareRemoteV2 = `t3-thread://v2/box/${threadId}`;
+    const bareWithTrailingText = `${bareRemoteV2} (from earlier)`;
+
+    yield* callTool("t3_thread_read", { threadId: bareV1 });
+    yield* callTool("t3_thread_read", { threadId: `  ${bareLocalV2}  ` });
+    yield* callTool("t3_thread_read", { threadId: bareRemoteV2 });
+    yield* callTool("t3_thread_read", { threadId: bareRemoteV2, environmentId: null });
+    yield* callTool("t3_thread_read", { threadId: bareWithTrailingText });
+    yield* callTool("local_thread_tool", { threadId: bareV1 });
+    const unreachable = yield* callTool("local_thread_tool", { threadId: bareRemoteV2 });
+    expect(JSON.stringify(unreachable.content)).not.toContain("environmentId");
+
+    const merge = { action: "merge_back", threadId: "thread-source" };
+    const bareTargetV1 = "t3-thread://v1/thread-target";
+    const bareTargetLocalV2 = `t3-thread://v2/${environmentId}/thread-target`;
+    const bareTargetRemoteV2 = "t3-thread://v2/box/thread-target";
+    yield* callTool("t3_thread_transfer", { ...merge, targetThreadId: bareTargetV1 });
+    yield* callTool("t3_thread_transfer", { ...merge, targetThreadId: bareTargetLocalV2 });
+    yield* callTool("t3_thread_transfer", { ...merge, targetThreadId: bareTargetRemoteV2 });
+    yield* callTool("t3_thread_transfer", {
+      ...merge,
+      environmentId: "box",
+      targetThreadId: bareTargetV1,
+    });
+    yield* callTool("t3_thread_transfer", {
+      ...merge,
+      environmentId: "box",
+      targetThreadId: bareTargetLocalV2,
+    });
+    yield* callTool("t3_thread_transfer", {
+      ...merge,
+      environmentId: "box",
+      targetThreadId: bareTargetRemoteV2,
+    });
+
+    expect(calls).toEqual([
+      { threadId },
+      { threadId },
+      { threadId: bareWithTrailingText },
+      { threadId },
+      { threadId: bareRemoteV2 },
+      { ...merge, targetThreadId: "thread-target" },
+      { ...merge, targetThreadId: "thread-target" },
+      { ...merge, targetThreadId: bareTargetRemoteV2 },
+    ]);
+    expect(forwarded).toEqual([
+      { environmentId: "box", threadId },
+      { environmentId: "box", threadId },
+      { ...merge, environmentId: "box", targetThreadId: bareTargetV1 },
+      { ...merge, environmentId: "box", targetThreadId: bareTargetLocalV2 },
+      { ...merge, environmentId: "box", targetThreadId: "thread-target" },
+    ]);
+  }).pipe(Effect.provide(layerRecordingTools(calls, forwarded)));
+});
+
 it.effect("decodes a JSON-stringified delegate target as the same object", () => {
   const calls: Array<unknown> = [];
   return Effect.gen(function* () {

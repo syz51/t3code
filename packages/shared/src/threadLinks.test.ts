@@ -12,6 +12,7 @@ import {
   hostedThreadLink,
   parseThreadLinkHref,
   replaceThreadLinks,
+  threadIdOfToolInput,
   threadLinkCandidates,
   threadLinkLabelText,
   threadLinkRefs,
@@ -298,6 +299,22 @@ describe("thread links", () => {
     expect(parseThreadLinkHref(link.slice(1, -1))).toEqual(
       ref("env-1", "thread:delegated-task:mcp%3A1"),
     );
+  });
+
+  it("extracts the thread id from bare, Markdown, autolink, and hosted tool inputs", () => {
+    expect(threadIdOfToolInput("t3-thread://v1/mcp:1234")).toBe("mcp:1234");
+    expect(threadIdOfToolInput("  t3-thread://v1/thread-1  ")).toBe("thread-1");
+    expect(threadIdOfToolInput("t3-thread://v2/env-1/thread:a/b%3A1")).toBe("thread:a/b%3A1");
+    expect(threadIdOfToolInput("  t3-thread://v2/env-1/thread-2  ")).toBe("thread-2");
+    expect(threadIdOfToolInput("[Fix](t3-thread://v2/env-1/thread-3)")).toBe("thread-3");
+    expect(threadIdOfToolInput("<t3-thread://v1/thread-4>")).toBe("thread-4");
+    expect(threadIdOfToolInput("https://app.t3.codes/threads/env-1/thread-5")).toBe("thread-5");
+    expect(threadIdOfToolInput("  plain-thread-id  ")).toBe("plain-thread-id");
+    expect(threadIdOfToolInput("t3-thread://v2/env-1/")).toBe("t3-thread://v2/env-1/");
+    expect(threadIdOfToolInput("t3-thread://v2/box/t1 (from earlier)")).toBe(
+      "t3-thread://v2/box/t1 (from earlier)",
+    );
+    expect(threadIdOfToolInput("t3-thread://v1/bad [Fix](t3-thread://v2/local/good)")).toBe("good");
   });
 });
 
