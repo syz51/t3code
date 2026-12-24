@@ -347,7 +347,7 @@ export const WatchPullRequestResult = Schema.Struct({
       description: "The PR already ended, so nothing was watched.",
     }),
   ),
-  checksState: Schema.optional(PullRequestChecksState),
+  checksState: Schema.optional(Schema.NullOr(PullRequestChecksState)),
   snoozedUntil: Schema.optional(
     Schema.String.annotate({
       description: "The thread stays snoozed until this time, so it is not back in the inbox yet.",
@@ -365,6 +365,9 @@ export const snoozedUnwatchNext = (snoozedUntil: string) =>
 
 export const CHECKS_ALREADY_PASSED_WATCH_NEXT =
   "Checks already pass on this head, so no wake will come for them. Act on that now; the watch still wakes you on later changes.";
+
+export const NO_CHECKS_AT_START_WATCH_NEXT =
+  "No checks have reported on this head yet. If this PR runs no checks, check readiness and act now; if CI is still starting, end your turn and the watch will wake you when checks report.";
 
 export const ThreadPullRequestEntry = Schema.Struct({
   ...PullRequestIdentity,

@@ -326,6 +326,29 @@ describe("PullRequestWatchService", () => {
     ),
   );
 
+  it.effect("surfaces null checksState when the host reports zero checks at watch start", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const empty = yield* makeHarness({ readChecksState: null });
+        const result = yield* empty.setWatching(true, {
+          url: "https://github.com/t3tools/t3code/pull/9",
+        });
+        expect(result).toMatchObject({ watching: true, wasWatching: false, checksState: null });
+        const [command] = yield* Ref.get(empty.commands);
+        expect(command?.type === "thread.pull-request.watch" ? command.checksPending : null).toBe(
+          false,
+        );
+
+        // Hosts whose summary omits checksState leave checksState undefined.
+        const omitted = yield* makeHarness({});
+        const omittedResult = yield* omitted.setWatching(true, {
+          url: "https://github.com/t3tools/t3code/pull/9",
+        });
+        expect("checksState" in omittedResult).toBe(false);
+      }),
+    ),
+  );
+
   it.effect("watches and unwatches a PR named by number alone in the project's repository", () =>
     Effect.scoped(
       Effect.gen(function* () {
