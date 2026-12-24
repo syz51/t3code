@@ -19,6 +19,8 @@ export interface T3CodeOrchestrationOptions {
 
 const T3_CODE_DEFAULT_SUBAGENT_GUIDANCE = `- Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude \`Agent\`, \`run_in_background:false\`; Codex \`spawn_agent\`, then wait). Use \`delegate_task\` for another provider's model (native types too), user-asked settings, children past native slots, a separate checkout (\`isolation:"worktree"\`), or \`delegate_task\` by name. Background agent: \`delegate_task\`, never a background \`Agent\`. Workflow only when asked.`;
 
+const T3_CODE_ANTIGRAVITY_TOOL_PREFIX_GUIDANCE = `- Antigravity exposes T3 MCP tools with the \`mcp_t3-code_\` prefix (e.g. \`mcp_t3-code_delegate_task\`, \`mcp_t3-code_tool_search\`, \`mcp_t3-code_tool_call\`); pass the unprefixed name in \`mcp_t3-code_tool_call\`.`;
+
 const T3_CODE_ANTIGRAVITY_SUBAGENT_GUIDANCE = `- Subagents: use native \`invoke_subagent\` (runs asynchronously in the background) when the child uses your provider, a model it offers, the same workspace, and no settings beyond yours. Use \`delegate_task\` for another provider's model (native types too), user-asked settings, children past native slots, a separate checkout (\`isolation:"worktree"\`), or \`delegate_task\` by name. Workflow only when asked.`;
 
 const T3_CODE_NO_NATIVE_SUBAGENT_GUIDANCE = `- Use \`delegate_task\` for subagents, including when the child uses your provider and model. Set \`isolation:"worktree"\` for a separate checkout. Workflow only when asked.`;
@@ -27,13 +29,14 @@ const T3_CODE_NO_NATIVE_SUBAGENT_GUIDANCE = `- Use \`delegate_task\` for subagen
 function orchestrationSections(
   subagentGuidance: string,
   { themeRouting = false, widgetRouting = false }: T3CodeOrchestrationOptions = {},
+  toolPrefixGuidance?: string,
 ): ReadonlyArray<string> {
   return [
     `## T3 Code orchestration
 
 Ordinary coding tasks need no T3 tools.
 
-${subagentGuidance}
+${toolPrefixGuidance === undefined ? "" : `${toolPrefixGuidance}\n`}${subagentGuidance}
 - Call \`orchestrator_capabilities\` once per thread, before the first \`delegate_task\`. Again only after an error or a user-named provider change. Settings go in \`target.options\`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in \`task\`.
 - Start a new \`delegate_task\` by default for reviews and re-checks. Include the original brief, prior findings and objections.
 - If the user wants to keep working with a reviewer, continue the delegate's thread with \`t3_thread_send\` even after the review ends. For native reviewers, use the provider's follow-up tool if available.
@@ -82,7 +85,7 @@ export const T3_CODE_ORCHESTRATION_INSTRUCTIONS = t3CodeOrchestrationInstruction
 
 export const T3_CODE_ANTIGRAVITY_ORCHESTRATION_INSTRUCTIONS = `
 
-${orchestrationSections(T3_CODE_ANTIGRAVITY_SUBAGENT_GUIDANCE).join("\n\n")}
+${orchestrationSections(T3_CODE_ANTIGRAVITY_SUBAGENT_GUIDANCE, undefined, T3_CODE_ANTIGRAVITY_TOOL_PREFIX_GUIDANCE).join("\n\n")}
 `;
 
 export const T3_CODE_BROWSER_TOOL_INSTRUCTIONS = `
