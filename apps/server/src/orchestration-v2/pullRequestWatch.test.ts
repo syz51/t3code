@@ -9,6 +9,7 @@ import { assert, describe, it } from "@effect/vitest";
 import { offerablePromptSuggestion } from "@t3tools/provider-core/server/promptSuggestion";
 
 import {
+  PULL_REQUEST_WATCH_NO_CHECKS_MS,
   PULL_REQUEST_WATCH_WAKE_LIMIT,
   evaluatePullRequestWatch as evaluate,
   pullRequestWatchMessage,
@@ -891,6 +892,81 @@ describe("evaluatePullRequestWatch", () => {
       anHourLater(watch({ awaitingBaseline: "all" }), detail({ checks: [] })).flat(),
       ["no-checks"],
     );
+  });
+
+  it("emits no-checks once after the 3-minute deadline while tolerating late-starting checks", () => {
+    assert.equal(PULL_REQUEST_WATCH_NO_CHECKS_MS, 3 * 60_000);
+    const empty = detail({ checks: [] });
+    const start = evaluate(watch({ awaitingBaseline: "all" }), empty, noRemarks, 0);
+    assert.deepEqual(start.changes, []);
+    assert.isTrue(start.next.checksPending);
+    assert.isNotNull(start.next.checksAwaitedSince);
+
+    const beforeDeadline = evaluate(
+      start.next,
+      empty,
+      noRemarks,
+      PULL_REQUEST_WATCH_NO_CHECKS_MS - 1,
+    );
+    assert.deepEqual(beforeDeadline.changes, []);
+    assert.isTrue(beforeDeadline.next.checksPending);
+    assert.equal(beforeDeadline.next.checksAwaitedSince, start.next.checksAwaitedSince);
+
+    // Late-registering CI before the deadline cancels the no-checks timer cleanly.
+    const lateCheck = evaluate(
+      beforeDeadline.next,
+      detail({ checks: [check("ci", "pending")] }),
+      noRemarks,
+      PULL_REQUEST_WATCH_NO_CHECKS_MS - 1_000,
+    );
+    assert.deepEqual(lateCheck.changes, []);
+    assert.isNull(lateCheck.next.checksAwaitedSince);
+    assert.isTrue(lateCheck.next.checksPending);
+
+    // Without checks by the deadline on a host that always reports checks, emit no-checks once.
+    const atDeadline = evaluate(
+      beforeDeadline.next,
+      empty,
+      noRemarks,
+      PULL_REQUEST_WATCH_NO_CHECKS_MS,
+    );
+    assert.deepEqual(atDeadline.changes, [{ kind: "no-checks", minutes: 3 }]);
+    assert.isNull(atDeadline.next.checksAwaitedSince);
+    assert.isFalse(atDeadline.next.checksPending);
+    assert.deepEqual(
+      evaluate(atDeadline.next, empty, noRemarks, PULL_REQUEST_WATCH_NO_CHECKS_MS + 60_000).changes,
+      [],
+    );
+
+    // CI that registers even after the 3-minute no-checks wake still reports its outcome.
+    const postWakePending = evaluate(
+      atDeadline.next,
+      detail({ checks: [check("ci", "pending")] }),
+      noRemarks,
+      PULL_REQUEST_WATCH_NO_CHECKS_MS + 60_000,
+    );
+    assert.deepEqual(postWakePending.changes, []);
+    assert.isTrue(postWakePending.next.checksPending);
+    assert.deepEqual(
+      evaluate(
+        postWakePending.next,
+        detail({ checks: [check("ci", "success")] }),
+        noRemarks,
+        PULL_REQUEST_WATCH_NO_CHECKS_MS + 120_000,
+      ).changes,
+      [{ kind: "checks-passed", count: 1, required: false }],
+    );
+
+    // Hosts that do not always report checks clear the wait silently at the deadline.
+    const silentHost = evaluate(
+      beforeDeadline.next,
+      detail({ checks: [], capabilities: capabilities(false) }),
+      noRemarks,
+      PULL_REQUEST_WATCH_NO_CHECKS_MS,
+    );
+    assert.deepEqual(silentHost.changes, []);
+    assert.isNull(silentHost.next.checksAwaitedSince);
+    assert.isFalse(silentHost.next.checksPending);
   });
 });
 

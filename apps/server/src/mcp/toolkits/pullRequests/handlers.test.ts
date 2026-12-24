@@ -57,7 +57,11 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as McpToolAccessTestkit from "../../McpToolAccess.testkit.ts";
 import * as PullRequestsHandlers from "./handlers.ts";
-import { PullRequestsToolkit } from "./tools.ts";
+import {
+  CHECKS_ALREADY_PASSED_WATCH_NEXT,
+  NO_CHECKS_AT_START_WATCH_NEXT,
+  PullRequestsToolkit,
+} from "./tools.ts";
 
 const PROJECT_ID = ProjectId.make("project-1");
 const THREAD_ID = ThreadId.make("thread-1");
@@ -164,6 +168,7 @@ interface HarnessOptions {
   readonly reject?: (command: OrchestrationCommand) => string | null;
   readonly projects?: ReadonlyArray<OrchestrationProjectShell>;
   readonly pullRequests?: Partial<PullRequestService.PullRequestService["Service"]>;
+  readonly watches?: Partial<PullRequestWatchService.PullRequestWatchService["Service"]>;
   readonly git?: Partial<GitManager.GitManager["Service"]>;
   readonly managedPolicy?: Parameters<typeof ServerSettings.layerTest>[1];
 }
@@ -224,6 +229,7 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
       PullRequestWatchService.PullRequestWatchService.of({
         setWatching: () => Effect.die("unused"),
         withChecksAtStart: Effect.succeed,
+        ...options.watches,
       }),
     ),
     Layer.succeed(
@@ -2291,6 +2297,42 @@ it.layer(layerBaseSupport)("pull requests toolkit", (it) => {
           .call("pull_request_update", { requestReviewers: ["nobody"] })
           .pipe(Effect.flip);
         expect(unknown.message).toContain("No reviewer named nobody");
+      }),
+    );
+
+    it.effect("surfaces empty-check guidance in watch_pull_request when checksState is null", () =>
+      Effect.gen(function* () {
+        const target = {
+          host: "github.com",
+          repository: "t3tools/t3code",
+          number: 9,
+          url: "https://github.com/t3tools/t3code/pull/9",
+        };
+        const cases: ReadonlyArray<{
+          readonly checksState: PullRequestSummary["checksState"];
+          readonly expectedNext: string | undefined;
+        }> = [
+          { checksState: null, expectedNext: NO_CHECKS_AT_START_WATCH_NEXT },
+          { checksState: "passing", expectedNext: CHECKS_ALREADY_PASSED_WATCH_NEXT },
+          { checksState: "pending", expectedNext: undefined },
+          { checksState: undefined, expectedNext: undefined },
+        ];
+        for (const { checksState, expectedNext } of cases) {
+          const harness = yield* makeHarness({
+            watches: {
+              setWatching: () =>
+                Effect.succeed({
+                  ...target,
+                  watching: true,
+                  wasWatching: false,
+                  ...(checksState !== undefined ? { checksState } : {}),
+                }),
+            },
+          });
+          const result = yield* harness.call("watch_pull_request", { url: target.url });
+          expect(result.checksState).toBe(checksState);
+          expect(result.next).toBe(expectedNext);
+        }
       }),
     );
   });

@@ -72,8 +72,8 @@ export class PullRequestWatchService extends Context.Service<
         readonly wasWatching: boolean;
         /** Set when the PR already ended, so no watch was registered. */
         readonly state?: "merged" | "closed";
-        /** CI as the start read saw it. Checks that already passed never wake the watch. */
-        readonly checksState?: PullRequestChecksState;
+        /** CI as the start read saw it, or null when the host reported no checks yet. */
+        readonly checksState?: PullRequestChecksState | null;
         /** Set when a stop leaves the thread snoozed, so it does not return to the inbox yet. */
         readonly snoozedUntil?: string;
       },
@@ -191,7 +191,7 @@ const make = Effect.gen(function* () {
     if (watching && before?.snapshot?.state === "merged") return alreadyEnded("merged");
     // A pending rollup has no failure yet, so any failure the first read finds is news.
     let checksPendingAtStart: boolean | undefined;
-    let checksStateAtStart: PullRequestChecksState | undefined;
+    let checksStateAtStart: PullRequestChecksState | null | undefined;
     if (watching && !wasWatching) {
       const read = yield* readSummary(thread.projectId, target).pipe(
         Effect.catchTags({
@@ -202,7 +202,7 @@ const make = Effect.gen(function* () {
       );
       if (read?.state === "merged" || read?.state === "closed") return alreadyEnded(read.state);
       checksPendingAtStart = read === undefined ? undefined : read.checksState === "pending";
-      checksStateAtStart = read?.checksState ?? undefined;
+      checksStateAtStart = read?.checksState;
     }
     const uuid = yield* random.uuidV4().pipe(Effect.orDie);
     const update = Effect.gen(function* () {
@@ -267,11 +267,12 @@ const make = Effect.gen(function* () {
       !watching && after.snoozedUntil != null && DateTime.isGreaterThan(after.snoozedUntil, now)
         ? DateTime.formatIso(after.snoozedUntil)
         : undefined;
+    const isWatching = watchedLink(after)?.watch !== undefined;
     return {
       ...target,
-      watching: watchedLink(after)?.watch !== undefined,
+      watching: isWatching,
       wasWatching,
-      ...(checksStateAtStart !== undefined && { checksState: checksStateAtStart }),
+      ...(isWatching && checksStateAtStart !== undefined && { checksState: checksStateAtStart }),
       ...(snoozedUntil !== undefined && { snoozedUntil }),
     };
   }, Effect.scoped);
