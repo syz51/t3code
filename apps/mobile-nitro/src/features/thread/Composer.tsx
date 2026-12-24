@@ -1414,7 +1414,7 @@ export const Composer = memo(function Composer(props: {
     } else {
       reviewComments.commit();
       if (freshContext) setFreshSessionPending(composerKey, false);
-      setKeepFullHistory(composerKey, false);
+      setKeepFullHistory(composerKey, undefined);
       armLiveActivityForThread(
         props.threadRef,
         reviewComments.text.split("\n")[0]?.slice(0, 60) ?? "",
@@ -1699,9 +1699,9 @@ export const Composer = memo(function Composer(props: {
   const compactControl =
     compaction.tokens === null ? null : (
       <CompactBeforeSendControl
-        composerKey={composerKey}
         tokens={compaction.tokens}
         keepFullHistory={compaction.keepFullHistory}
+        onToggle={compaction.toggleKeepFullHistory}
         enabled={canOperate}
       />
     );

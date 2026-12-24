@@ -14,7 +14,11 @@ import {
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { compactBeforeSendTokens } from "./contextWindow.ts";
+import {
+  compactBeforeSendTokens,
+  defaultKeepFullHistoryForProvider,
+  resolveKeepFullHistory,
+} from "./contextWindow.ts";
 import type { ThreadStructure } from "./models.ts";
 import { v2Projection } from "./orchestrationV2TestFixtures.ts";
 
@@ -289,5 +293,21 @@ describe("compactBeforeSendTokens", () => {
     expect(compactBeforeSendTokens(sendInput(overrides as Parameters<typeof sendInput>[0]))).toBe(
       expected === true ? 293_611 : expected === false ? null : expected,
     );
+  });
+});
+
+describe("resolveKeepFullHistory", () => {
+  it("defaults Antigravity to opt-in (keep full history) and Claude to opt-out", () => {
+    expect(defaultKeepFullHistoryForProvider("antigravity")).toBe(true);
+    expect(defaultKeepFullHistoryForProvider("claudeAgent")).toBe(false);
+    expect(defaultKeepFullHistoryForProvider(null)).toBe(false);
+
+    expect(resolveKeepFullHistory("antigravity", undefined)).toBe(true);
+    expect(resolveKeepFullHistory("antigravity", false)).toBe(false);
+    expect(resolveKeepFullHistory("antigravity", true)).toBe(true);
+
+    expect(resolveKeepFullHistory("claudeAgent", undefined)).toBe(false);
+    expect(resolveKeepFullHistory("claudeAgent", true)).toBe(true);
+    expect(resolveKeepFullHistory("claudeAgent", false)).toBe(false);
   });
 });

@@ -280,6 +280,17 @@ export function hasDismissedResumeCompaction(
   });
 }
 
+export function defaultKeepFullHistoryForProvider(provider: string | null | undefined): boolean {
+  return provider === "antigravity";
+}
+
+export function resolveKeepFullHistory(
+  provider: string | null | undefined,
+  override: boolean | undefined,
+): boolean {
+  return override ?? defaultKeepFullHistoryForProvider(provider);
+}
+
 export function resumeCompactionAvailableAtMs(input: {
   readonly provider: string | null | undefined;
   readonly usedTokens: number | null | undefined;
