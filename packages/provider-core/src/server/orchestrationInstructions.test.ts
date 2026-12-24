@@ -7,6 +7,7 @@ import {
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
   T3_CODE_ORCHESTRATION_SECTIONS,
+  t3AcpInstructionBlockDigest,
   t3AcpPromptWithInstructions,
   t3OrchestrationPrompt,
   t3OrchestrationSystemPrompt,
@@ -128,6 +129,51 @@ describe("T3 device instructions", () => {
     assert.include(withProxy, "including `delegate_task`");
     assert.include(withProxy, "tool_call({ name, arguments })");
     assert.notInclude(t3AcpPromptWithInstructions({ prompt: "Hi.", state }), "tool_call(");
+  });
+
+  it("deduplicates identical ACP instruction blocks by digest and reinjects when instruction text changes", () => {
+    const state = {
+      interactionMode: "default",
+      hasT3Mcp: true,
+      hasDeviceTools: false,
+      hasBrowserTools: true,
+      toolExposure: "deferred-proxy",
+    } as const;
+    const v1Wrapped = t3AcpPromptWithInstructions({
+      prompt: "First turn.",
+      state,
+      orchestrationInstructions: "Rule v1.",
+    });
+    const v1Digest = t3AcpInstructionBlockDigest(
+      v1Wrapped.slice(0, v1Wrapped.indexOf("\n\n<user_request>\n")),
+    );
+    assert.equal(
+      t3AcpPromptWithInstructions({
+        prompt: "Continue work.",
+        state,
+        orchestrationInstructions: "Rule v1.",
+        previousDigest: v1Digest,
+      }),
+      "Continue work.",
+    );
+
+    const updated = t3AcpPromptWithInstructions({
+      prompt: "Continue work.",
+      state,
+      orchestrationInstructions: "Rule v2.",
+      previousDigest: v1Digest,
+    });
+    assert.include(updated, "<t3_code_instructions>");
+    assert.include(updated, "Rule v2.");
+    assert.include(updated, "<user_request>\nContinue work.\n</user_request>");
+
+    const planMode = t3AcpPromptWithInstructions({
+      prompt: "Plan it.",
+      state: { ...state, interactionMode: "plan" },
+      orchestrationInstructions: "Rule v1.",
+      previousDigest: v1Digest,
+    });
+    assert.include(planMode, "T3 Code interaction mode: Plan");
   });
 
   it("strips echoed T3 prompt-instruction envelopes without mangling normal prose", () => {

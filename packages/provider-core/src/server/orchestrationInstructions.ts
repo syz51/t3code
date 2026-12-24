@@ -1,3 +1,5 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- A synchronous digest inside the pure prompt builder.
+import * as NodeCrypto from "node:crypto";
 import type { ProviderInteractionMode } from "@t3tools/contracts";
 import type { McpToolExposureMode } from "./mcpSession.ts";
 import { AGENT_FEEDBACK_INSTRUCTIONS } from "./runtimeInstructions.ts";
@@ -137,22 +139,10 @@ export interface T3AcpInstructionState {
   readonly toolExposure?: McpToolExposureMode | undefined;
 }
 
-/** ACP lacks system/developer fields; inject context on first prompt and tool/mode changes. */
-export function t3AcpPromptWithInstructions(input: {
-  readonly prompt: string;
+function t3AcpInstructionBlock(input: {
   readonly state: T3AcpInstructionState;
-  readonly previousState?: T3AcpInstructionState;
   readonly orchestrationInstructions?: string;
 }): string {
-  if (
-    input.previousState?.interactionMode === input.state.interactionMode &&
-    input.previousState.hasT3Mcp === input.state.hasT3Mcp &&
-    input.previousState.hasDeviceTools === input.state.hasDeviceTools &&
-    input.previousState.hasBrowserTools === input.state.hasBrowserTools &&
-    input.previousState.toolExposure === input.state.toolExposure
-  ) {
-    return input.prompt;
-  }
   const instructions = [
     input.state.interactionMode === "plan"
       ? T3_CODE_ACP_PLAN_MODE_INSTRUCTIONS
@@ -169,7 +159,41 @@ export function t3AcpPromptWithInstructions(input: {
         ]
       : []),
   ];
-  return `<t3_code_instructions>\n${instructions.join("\n\n")}\n</t3_code_instructions>\n\n<user_request>\n${input.prompt}\n</user_request>`;
+  return `<t3_code_instructions>\n${instructions.join("\n\n")}\n</t3_code_instructions>`;
+}
+
+export function t3AcpInstructionBlockDigest(block: string): string {
+  return NodeCrypto.createHash("sha256").update(block).digest("base64url");
+}
+
+/** ACP lacks system/developer fields; inject context on first prompt and instruction/mode changes. */
+export function t3AcpPromptWithInstructions(input: {
+  readonly prompt: string;
+  readonly state: T3AcpInstructionState;
+  readonly previousState?: T3AcpInstructionState;
+  readonly previousDigest?: string;
+  readonly orchestrationInstructions?: string;
+}): string {
+  const block = t3AcpInstructionBlock({
+    state: input.state,
+    ...(input.orchestrationInstructions === undefined
+      ? {}
+      : { orchestrationInstructions: input.orchestrationInstructions }),
+  });
+  if (input.previousDigest !== undefined) {
+    if (t3AcpInstructionBlockDigest(block) === input.previousDigest) {
+      return input.prompt;
+    }
+  } else if (
+    input.previousState?.interactionMode === input.state.interactionMode &&
+    input.previousState.hasT3Mcp === input.state.hasT3Mcp &&
+    input.previousState.hasDeviceTools === input.state.hasDeviceTools &&
+    input.previousState.hasBrowserTools === input.state.hasBrowserTools &&
+    input.previousState.toolExposure === input.state.toolExposure
+  ) {
+    return input.prompt;
+  }
+  return `${block}\n\n<user_request>\n${input.prompt}\n</user_request>`;
 }
 
 const T3_PROMPT_START = /^<t3_code(?:_orchestration)?_instructions>/;
