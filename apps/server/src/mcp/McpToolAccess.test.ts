@@ -27,6 +27,7 @@ import * as Stream from "effect/Stream";
 import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
 
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
@@ -709,6 +710,62 @@ it.layer(makeLinkedProbeServer())("linked tool access", (it) => {
     call(tool, scope, args).pipe(Effect.map((outcome) => expect(outcome).toBe(expected))),
   );
 });
+
+it.effect(
+  "writesThreads enforces target mode limits when called with a decoded delegated-task id or bare uuid",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const delegatedCommand = "command:mcp:11111111-1111-4111-8111-111111111111:delegate-task:1";
+      const encodedDelegated = ThreadId.make(
+        `thread:delegated-task:${encodeURIComponent(delegatedCommand)}`,
+      );
+      const mcpUuid = ThreadId.make("22222222-2222-4222-8222-222222222222");
+      const mcpFullAccess = ThreadId.make(`mcp:${mcpUuid}`);
+      yield* seedThread(projections, encodedDelegated, { runtimeMode: "full-access" });
+      yield* seedThread(projections, mcpFullAccess, { runtimeMode: "full-access" });
+
+      for (const alias of [
+        ThreadId.make(`thread:delegated-task:${delegatedCommand}`),
+        ThreadId.make(`delegated-task:${delegatedCommand}`),
+        mcpUuid,
+      ]) {
+        expect(yield* call("writes_threads", supervised, { threadId: alias })).toBe(
+          "runtime_mode_escalation_denied",
+        );
+      }
+    }).pipe(Effect.provide(makeLinkedProbeServer())),
+);
+
+it.effect(
+  "writesThreads fails closed when bare-uuid index lookup errors instead of bypassing mode checks",
+  () =>
+    Effect.gen(function* () {
+      const bareUuid = ThreadId.make("33333333-3333-4333-8333-333333333333");
+      const baseLayer = makeLinkedProbeServer();
+      const failingIndexLayer = Layer.effect(
+        ThreadManagement.ThreadManagementService,
+        Effect.map(ThreadManagement.ThreadManagementService, (real) =>
+          ThreadManagement.ThreadManagementService.of({
+            ...real,
+            listActiveShellIndex: () =>
+              Effect.fail(
+                new Orchestrator.OrchestratorProjectionError({
+                  threadId: bareUuid,
+                  cause: new Error("transient read failure"),
+                }),
+              ),
+          }),
+        ),
+      ).pipe(Layer.provideMerge(baseLayer));
+
+      expect(
+        yield* call("writes_threads", supervised, { threadId: bareUuid }).pipe(
+          Effect.provide(failingIndexLayer),
+        ),
+      ).toBe("orchestration_error");
+    }),
+);
 
 it.effect("refuses to build a thread-bound tool that outside clients would be offered", () =>
   Effect.gen(function* () {

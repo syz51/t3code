@@ -36,6 +36,7 @@ import {
   assertTargetWithinLimits,
   isLiveCallerShell,
   readThread,
+  resolveThreadShell,
 } from "./threadAccess.ts";
 
 const bareId = ThreadId.make("5d0b4a3e-8c1f-4a52-9d37-2f6c7e1b9a04");
@@ -73,11 +74,7 @@ const makeThreadsLayer = () => {
   );
 };
 
-const readBare = (
-  existing: ReadonlyArray<ThreadId>,
-  scope: McpInvocationContext.McpInvocationScope = client,
-  threadId: ThreadId = bareId,
-) =>
+const seedThreads = (existing: ReadonlyArray<ThreadId>) =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     for (const [index, id] of existing.entries()) {
@@ -96,32 +93,173 @@ const readBare = (
         creationSource: "web",
       });
     }
-    return yield* readThread(threadId).pipe(Effect.flip);
-  }).pipe(
+  });
+
+const readSeeded = (
+  existing: ReadonlyArray<ThreadId>,
+  scope: McpInvocationContext.McpInvocationScope = client,
+  threadId: ThreadId = bareId,
+) =>
+  seedThreads(existing).pipe(
+    Effect.andThen(readThread(threadId)),
     Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
     Effect.provide(makeThreadsLayer()),
   );
 
-it.effect("points a bare uuid at the mcp: thread it belongs to", () =>
-  Effect.gen(function* () {
-    const error = yield* readBare([ThreadId.make(`mcp:${bareId}`)]);
+const readBare = (
+  existing: ReadonlyArray<ThreadId>,
+  scope: McpInvocationContext.McpInvocationScope = client,
+  threadId: ThreadId = bareId,
+) =>
+  seedThreads(existing).pipe(
+    Effect.andThen(readThread(threadId).pipe(Effect.flip)),
+    Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+    Effect.provide(makeThreadsLayer()),
+  );
 
-    expect(error.code).toBe("thread_not_found");
-    expect(error.message).toBe(
-      `The thread was not found. Did you mean \`mcp:${bareId}\`? ${linksHint}`,
-    );
-  }),
+it.effect(
+  "resolves bare uuids, context ids, and decoded delegated/project ids to stored threads",
+  () =>
+    Effect.gen(function* () {
+      const mcpStored = ThreadId.make(`mcp:${bareId}`);
+      const delegatedCommand = `command:mcp:${bareId}:delegate-task:${bareId}`;
+      const delegatedStored = ThreadId.make(
+        `thread:delegated-task:${encodeURIComponent(delegatedCommand)}`,
+      );
+      const projectStored = ThreadId.make(
+        `thread:project:${encodeURIComponent("mcp:proj-1")}:${bareId}`,
+      );
+      const launchHash = "a".repeat(64);
+      const launchStored = ThreadId.make(`mcp:launch:${launchHash}`);
+
+      const fromBareMcp = yield* readSeeded([mcpStored], client, bareId);
+      expect(fromBareMcp.projection.thread.id).toBe(mcpStored);
+
+      const fromUrlEncodedMcp = yield* readSeeded(
+        [mcpStored],
+        client,
+        ThreadId.make(encodeURIComponent(mcpStored)),
+      );
+      expect(fromUrlEncodedMcp.projection.thread.id).toBe(mcpStored);
+
+      const fromContextId = yield* readSeeded([bareId], client, ThreadId.make(`thread_${bareId}`));
+      expect(fromContextId.projection.thread.id).toBe(bareId);
+
+      const fromDecodedDelegated = yield* readSeeded(
+        [delegatedStored],
+        client,
+        ThreadId.make(`thread:delegated-task:${delegatedCommand}`),
+      );
+      expect(fromDecodedDelegated.projection.thread.id).toBe(delegatedStored);
+
+      const fromPrefixlessDelegated = yield* readSeeded(
+        [delegatedStored],
+        client,
+        ThreadId.make(`delegated-task:${delegatedCommand}`),
+      );
+      expect(fromPrefixlessDelegated.projection.thread.id).toBe(delegatedStored);
+
+      const fromEncodedPrefixlessDelegated = yield* readSeeded(
+        [delegatedStored],
+        client,
+        ThreadId.make(`delegated-task:${encodeURIComponent(delegatedCommand)}`),
+      );
+      expect(fromEncodedPrefixlessDelegated.projection.thread.id).toBe(delegatedStored);
+
+      const fromBareUuidDelegated = yield* readSeeded([delegatedStored], client, bareId);
+      expect(fromBareUuidDelegated.projection.thread.id).toBe(delegatedStored);
+
+      const fromBareUuidProject = yield* readSeeded([projectStored], client, bareId);
+      expect(fromBareUuidProject.projection.thread.id).toBe(projectStored);
+
+      const fromDecodedProject = yield* readSeeded(
+        [projectStored],
+        client,
+        ThreadId.make(`thread:project:mcp:proj-1:${bareId}`),
+      );
+      expect(fromDecodedProject.projection.thread.id).toBe(projectStored);
+
+      const fromPrefixlessDecodedProject = yield* readSeeded(
+        [projectStored],
+        client,
+        ThreadId.make(`project:mcp:proj-1:${bareId}`),
+      );
+      expect(fromPrefixlessDecodedProject.projection.thread.id).toBe(projectStored);
+
+      const fromPrefixlessEncodedProject = yield* readSeeded(
+        [projectStored],
+        client,
+        ThreadId.make(`project:${encodeURIComponent("mcp:proj-1")}:${bareId}`),
+      );
+      expect(fromPrefixlessEncodedProject.projection.thread.id).toBe(projectStored);
+
+      const mcpCreatedStored = ThreadId.make(
+        `thread:mcp:${encodeURIComponent("provider-session:sess-1")}:req-1:0`,
+      );
+      const fromDecodedMcpCreated = yield* readSeeded(
+        [mcpCreatedStored],
+        client,
+        ThreadId.make("thread:mcp:provider-session:sess-1:req-1:0"),
+      );
+      expect(fromDecodedMcpCreated.projection.thread.id).toBe(mcpCreatedStored);
+
+      const fromLaunchHash = yield* readSeeded([launchStored], client, ThreadId.make(launchHash));
+      expect(fromLaunchHash.projection.thread.id).toBe(launchStored);
+    }),
 );
 
-it.effect("points an attached thread's thread_ context id at the thread it names", () =>
-  Effect.gen(function* () {
-    const error = yield* readBare([bareId], client, ThreadId.make(`thread_${bareId}`));
+it.effect(
+  "propagates listActiveShellIndex errors from resolveThreadShell instead of failing open",
+  () =>
+    Effect.gen(function* () {
+      const readError = new Orchestrator.OrchestratorProjectionError({
+        threadId: ThreadId.make("thread:shell"),
+        cause: new Error("sqlite busy"),
+      });
+      const error = yield* resolveThreadShell(
+        {
+          getThreadShell: () => Effect.succeed(null),
+          listActiveShellIndex: () => Effect.fail(readError),
+        },
+        bareId,
+      ).pipe(Effect.flip);
+      expect(error).toBe(readError);
+    }),
+);
 
-    expect(error.code).toBe("thread_not_found");
-    expect(error.message).toBe(
-      `The thread was not found. Did you mean \`${bareId}\`? ${linksHint}`,
-    );
-  }),
+it.effect(
+  "keeps exact matches over aliases and refuses ambiguous or unmatched ids with guidance",
+  () =>
+    Effect.gen(function* () {
+      const mcpStored = ThreadId.make(`mcp:${bareId}`);
+      const exactMatch = yield* readSeeded([bareId, mcpStored], client, bareId);
+      expect(exactMatch.projection.thread.id).toBe(bareId);
+
+      const projectA = ThreadId.make(
+        `thread:project:${encodeURIComponent("mcp:proj-a")}:${bareId}`,
+      );
+      const projectB = ThreadId.make(
+        `thread:project:${encodeURIComponent("mcp:proj-b")}:${bareId}`,
+      );
+      const ambiguous = yield* readBare([projectA, projectB], client, bareId);
+      expect(ambiguous.code).toBe("thread_not_found");
+      expect(ambiguous.message).toContain("matches multiple threads");
+      expect(ambiguous.message).toContain(projectA);
+      expect(ambiguous.message).toContain(projectB);
+      expect(ambiguous.message).toContain("t3-thread://v2/<environmentId>/<threadId>");
+
+      const missing = yield* readBare(
+        [],
+        client,
+        ThreadId.make("delegated-task:command:mcp:missing"),
+      );
+      expect(missing.code).toBe("thread_not_found");
+      expect(missing.message).toContain("thread:delegated-task:<encodedCommandId>");
+      expect(missing.message).toContain("thread:project:<encodedProjectId>:<uuid>");
+      expect(missing.message).toContain("mcp:<uuid>");
+      expect(missing.message).toContain("t3-thread://v2/<environmentId>/<threadId>");
+      expect(missing.message).toContain(linksHint);
+    }),
 );
 
 it.effect("identifies the target and effective caller ceiling when a thread write is refused", () =>

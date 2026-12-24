@@ -7,7 +7,7 @@ import * as PeerLinkRequests from "../../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
 import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
 import * as ThreadHandoff from "../../../peer/handoff/ThreadHandoff.ts";
-import { readCaller } from "../../threadAccess.ts";
+import { readCaller, resolveThreadShell } from "../../threadAccess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as ToolFailures from "../../ToolFailures.ts";
@@ -60,19 +60,24 @@ const handlers = {
     (input) =>
       Effect.gen(function* () {
         const { threads } = yield* readCaller();
-        return yield* threads.stopWorkflow(input).pipe(
-          Effect.as({}),
-          Effect.mapError(
-            (cause) =>
-              new OrchestratorMcpFailure({
-                code:
-                  cause.reason === "unavailable" || cause.reason === "stop-failed"
-                    ? "orchestration_error"
-                    : "invalid_request",
-                message: cause.message,
-              }),
-          ),
+        const resolved = yield* resolveThreadShell(threads, input.threadId).pipe(
+          Effect.orElseSucceed(() => null),
         );
+        return yield* threads
+          .stopWorkflow({ ...input, threadId: resolved?.id ?? input.threadId })
+          .pipe(
+            Effect.as({}),
+            Effect.mapError(
+              (cause) =>
+                new OrchestratorMcpFailure({
+                  code:
+                    cause.reason === "unavailable" || cause.reason === "stop-failed"
+                      ? "orchestration_error"
+                      : "invalid_request",
+                  message: cause.message,
+                }),
+            ),
+          );
       }),
   ),
   // Claude can start a turn by itself before T3 starts its run, so a live-run check would refuse the mark.

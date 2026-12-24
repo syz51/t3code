@@ -38,48 +38,200 @@ import { fencingLinkOrigin } from "./linkOrigin.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 
 const delegatedTaskPrefix = "thread:delegated-task:";
-
-const launchHash = /^[0-9a-f]{64}$/;
-
-const encodedDelegatedTaskId = (threadId: ThreadId) => {
-  if (!threadId.startsWith(delegatedTaskPrefix)) return null;
-  const rest = threadId.slice(delegatedTaskPrefix.length);
-  // encodeURIComponent throws on lone surrogates, which a JSON string can carry.
-  if (!rest.isWellFormed()) return null;
-  const encoded = encodeURIComponent(rest);
-  return encoded === rest ? null : ThreadId.make(`${delegatedTaskPrefix}${encoded}`);
-};
-
-// Reads only: a copied id with raw colons names the stored encoded id; a partly encoded one stays ambiguous.
-export const readableDelegatedTaskId = (threadId: ThreadId) => {
-  const rest = threadId.slice(delegatedTaskPrefix.length);
-  return rest.includes(":") && !rest.includes("%") ? encodedDelegatedTaskId(threadId) : null;
-};
-
-const suggestedThreadId = (threadId: ThreadId) => {
-  if (launchHash.test(threadId)) return ThreadId.make(`mcp:launch:${threadId}`);
-  if (!threadId.startsWith(delegatedTaskPrefix)) return ThreadId.make(`mcp:${threadId}`);
-  return encodedDelegatedTaskId(threadId);
-};
-
+const bareDelegatedTaskPrefix = "delegated-task:";
+const projectThreadPrefix = "thread:project:";
+const bareProjectThreadPrefix = "project:";
+const mcpThreadPrefix = "thread:mcp:";
 // Attached-thread context ids are the thread id behind a `thread_` kind prefix.
 const attachedThreadContextPrefix = "thread_";
+
+const launchHash = /^[0-9a-f]{64}$/;
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const expectedThreadIdFormsHint =
+  " Pass the stored `threadId` (for example `<uuid>`, `mcp:<uuid>`, `thread:delegated-task:<encodedCommandId>`, or `thread:project:<encodedProjectId>:<uuid>`) or a thread link (`t3-thread://v2/<environmentId>/<threadId>` or `[title](t3-thread://v2/<environmentId>/<threadId>)`).";
+
+const encodeSegment = (value: string): string | null => {
+  // encodeURIComponent throws on lone surrogates, which a JSON string can carry.
+  if (!value.isWellFormed()) return null;
+  const encoded = encodeURIComponent(value);
+  return encoded === value ? null : encoded;
+};
+
+const safeDecodeURIComponent = (value: string): string | null => {
+  if (!value.includes("%")) return null;
+  try {
+    const decoded = decodeURIComponent(value);
+    return decoded !== value && decoded.length > 0 ? decoded : null;
+  } catch {
+    return null;
+  }
+};
+
+// A copied id with raw colons names the stored encoded id; a partly encoded one stays ambiguous.
+const encodedDelegatedTaskId = (raw: string): ThreadId | null => {
+  const rest = raw.startsWith(delegatedTaskPrefix)
+    ? raw.slice(delegatedTaskPrefix.length)
+    : raw.startsWith(bareDelegatedTaskPrefix)
+      ? raw.slice(bareDelegatedTaskPrefix.length)
+      : null;
+  if (rest === null || rest.length === 0 || rest.includes("%")) return null;
+  const encoded = encodeSegment(rest);
+  return encoded === null ? null : ThreadId.make(`${delegatedTaskPrefix}${encoded}`);
+};
+
+const encodedProjectThreadId = (raw: string): ThreadId | null => {
+  const rest = raw.startsWith(projectThreadPrefix)
+    ? raw.slice(projectThreadPrefix.length)
+    : raw.startsWith(bareProjectThreadPrefix)
+      ? raw.slice(bareProjectThreadPrefix.length)
+      : null;
+  if (rest === null || rest.length === 0 || rest.includes("%")) return null;
+  const lastColon = rest.lastIndexOf(":");
+  if (lastColon <= 0 || lastColon === rest.length - 1) return null;
+  const projectPart = rest.slice(0, lastColon);
+  const suffix = rest.slice(lastColon + 1);
+  if (!projectPart.includes(":")) return null;
+  const encoded = encodeSegment(projectPart);
+  return encoded === null ? null : ThreadId.make(`${projectThreadPrefix}${encoded}:${suffix}`);
+};
+
+const encodedMcpThreadId = (raw: string): ThreadId | null => {
+  if (!raw.startsWith(mcpThreadPrefix)) return null;
+  const rest = raw.slice(mcpThreadPrefix.length);
+  if (rest.length === 0 || rest.includes("%")) return null;
+  const lastColon = rest.lastIndexOf(":");
+  if (lastColon <= 0) return null;
+  const indexPart = rest.slice(lastColon + 1);
+  if (!/^\d+$/.test(indexPart)) return null;
+  const beforeIndex = rest.slice(0, lastColon);
+  const prevColon = beforeIndex.lastIndexOf(":");
+  if (prevColon <= 0 || prevColon === beforeIndex.length - 1) return null;
+  const namespacePart = beforeIndex.slice(0, prevColon);
+  const keyPart = beforeIndex.slice(prevColon + 1);
+  if (!namespacePart.includes(":")) return null;
+  const encodedNs = encodeSegment(namespacePart);
+  if (encodedNs === null || !keyPart.isWellFormed()) return null;
+  return ThreadId.make(
+    `${mcpThreadPrefix}${encodedNs}:${encodeURIComponent(keyPart)}:${indexPart}`,
+  );
+};
+
+const deterministicThreadIdCandidates = (threadId: ThreadId): ReadonlyArray<ThreadId> => {
+  const candidates: Array<ThreadId> = [];
+  const seen = new Set<string>([threadId]);
+  const add = (candidate: ThreadId | null) => {
+    if (candidate === null || candidate.length === 0 || seen.has(candidate)) return;
+    seen.add(candidate);
+    candidates.push(candidate);
+  };
+
+  const trimmed = threadId.trim();
+  if (trimmed.length === 0) return [];
+  if (trimmed !== threadId) add(ThreadId.make(trimmed));
+
+  const bases = [trimmed];
+  if (
+    trimmed.startsWith(attachedThreadContextPrefix) &&
+    trimmed.length > attachedThreadContextPrefix.length
+  ) {
+    const stripped = trimmed.slice(attachedThreadContextPrefix.length);
+    add(ThreadId.make(stripped));
+    bases.push(stripped);
+  }
+
+  for (const base of bases) {
+    const decoded = safeDecodeURIComponent(base);
+    if (decoded !== null) add(ThreadId.make(decoded));
+
+    if (base.startsWith(bareDelegatedTaskPrefix)) {
+      const rest = base.slice(bareDelegatedTaskPrefix.length);
+      if (rest.length > 0) add(ThreadId.make(`${delegatedTaskPrefix}${rest}`));
+    }
+    add(encodedDelegatedTaskId(base));
+
+    if (base.startsWith(bareProjectThreadPrefix)) {
+      const rest = base.slice(bareProjectThreadPrefix.length);
+      if (rest.length > 0) add(ThreadId.make(`${projectThreadPrefix}${rest}`));
+    }
+    add(encodedProjectThreadId(base));
+    add(encodedMcpThreadId(base));
+
+    if (launchHash.test(base)) {
+      add(ThreadId.make(`mcp:launch:${base}`));
+    } else if (uuidPattern.test(base)) {
+      const lower = base.toLowerCase();
+      if (lower !== base) add(ThreadId.make(lower));
+      add(ThreadId.make(`mcp:${base}`));
+      if (lower !== base) add(ThreadId.make(`mcp:${lower}`));
+    }
+  }
+
+  return candidates;
+};
+
+const bareUuidOf = (threadId: ThreadId): string | null => {
+  const trimmed = threadId.trim();
+  const base =
+    trimmed.startsWith(attachedThreadContextPrefix) &&
+    trimmed.length > attachedThreadContextPrefix.length
+      ? trimmed.slice(attachedThreadContextPrefix.length)
+      : trimmed;
+  return uuidPattern.test(base) ? base.toLowerCase() : null;
+};
+
+const matchesBareUuidSuffix = (id: ThreadId, uuid: string): boolean => {
+  const lower = id.toLowerCase();
+  return lower.endsWith(`:${uuid}`) || lower.endsWith(`%3a${uuid}`);
+};
+
+type ThreadShellLookup = Pick<
+  ThreadManagement.ThreadManagementService["Service"],
+  "getThreadShell"
+> &
+  Partial<Pick<ThreadManagement.ThreadManagementService["Service"], "listActiveShellIndex">>;
+
+// Index-only active-shell lookup; propagates errors so writesThreads fails closed.
+const findBareUuidMatches = Effect.fnUntraced(function* (
+  threads: Pick<ThreadShellLookup, "listActiveShellIndex">,
+  uuid: string,
+) {
+  if (threads.listActiveShellIndex === undefined) return [] as ReadonlyArray<ThreadId>;
+  const active = yield* threads.listActiveShellIndex();
+  return active.map((entry) => entry.id).filter((id) => matchesBareUuidSuffix(id, uuid));
+});
+
+/**
+ * Resolves a caller-supplied thread id to its live stored shell across MCP tools and
+ * `McpToolAccess.writesThreads` guards so permission checks and handlers always inspect
+ * the same target thread. Exact matches win, and a deleted exact match never falls back.
+ */
+export const resolveThreadShell = Effect.fn("mcp.resolveThreadShell", { attributes: routineSpan })(
+  function* (threads: ThreadShellLookup, threadId: ThreadId) {
+    const exact = yield* threads.getThreadShell(threadId);
+    if (exact !== null) {
+      return exact.deletedAt === null ? exact : null;
+    }
+    if (hasThreadLinks(threadId)) return null;
+    for (const candidate of deterministicThreadIdCandidates(threadId)) {
+      const shell = yield* threads.getThreadShell(candidate);
+      if (shell !== null && shell.deletedAt === null) {
+        return shell;
+      }
+    }
+    const bareUuid = bareUuidOf(threadId);
+    if (bareUuid === null) return null;
+    const suffixMatches = yield* findBareUuidMatches(threads, bareUuid);
+    if (suffixMatches.length !== 1) return null;
+    const matched = yield* threads.getThreadShell(suffixMatches[0]!);
+    return matched !== null && matched.deletedAt === null ? matched : null;
+  },
+);
 
 // A pasted link (bare, Markdown, or hosted) names its thread; only this environment's can be read here.
 const candidateThreadIds = (threadId: ThreadId, environmentId: EnvironmentId) => {
   if (!hasThreadLinks(threadId)) {
-    const ids = [threadId];
-    if (
-      threadId.startsWith(attachedThreadContextPrefix) &&
-      threadId.length > attachedThreadContextPrefix.length
-    ) {
-      ids.push(ThreadId.make(threadId.slice(attachedThreadContextPrefix.length)));
-    }
-    return ids.flatMap((id) => {
-      const suggested = suggestedThreadId(id);
-      const candidates = suggested === null ? [] : [suggested];
-      return id === threadId ? candidates : [id, ...candidates];
-    });
+    return deterministicThreadIdCandidates(threadId);
   }
   const link = parseThreadLinkHref(threadId);
   const refs =
@@ -90,13 +242,13 @@ const candidateThreadIds = (threadId: ThreadId, environmentId: EnvironmentId) =>
 };
 
 /**
- * Agents paste bare uuids for `mcp:<uuid>` threads, bare hashes for `mcp:launch:<hash>` threads, unencoded delegated-task ids, `thread_` attached-thread context ids, and thread links.
- * The id is never rewritten, so permission checks keyed on it still hold; the miss
- * only names a live thread the caller could read by its full id. Ids from another
- * machine miss here too. The link hint is static: listing links probes peers.
+ * Builds a `thread_not_found` error with actionable guidance: environment-id misuse,
+ * pasted thread links, ambiguous bare UUIDs, live candidate suggestions when called
+ * without prior resolution, and the expected stored/link forms when no thread matches.
+ * The link hint is static: listing links probes peers.
  */
 export const threadNotFound = Effect.fn("OrchestratorMcpService.threadNotFound")(function* (
-  threads: Pick<ThreadManagement.ThreadManagementService["Service"], "getThreadShell">,
+  threads: ThreadShellLookup,
   scope: McpInvocationContext.McpInvocationScope,
   threadId: ThreadId,
   message: string,
@@ -123,7 +275,7 @@ export const threadNotFound = Effect.fn("OrchestratorMcpService.threadNotFound")
   for (const candidate of candidateThreadIds(threadId, scope.environmentId)) {
     const shell = yield* threads.getThreadShell(candidate).pipe(Effect.orElseSucceed(() => null));
     if (shell !== null && shell.deletedAt === null) {
-      suggested = candidate;
+      suggested = shell.id;
       break;
     }
   }
@@ -133,7 +285,6 @@ export const threadNotFound = Effect.fn("OrchestratorMcpService.threadNotFound")
       message: `\`${threadId}\` is a thread link, not a thread id. Pass \`${suggested}\` instead.`,
     });
   }
-  const mcpHint = suggested === null ? "" : ` Did you mean \`${suggested}\`?`;
   const caller =
     scope.thread === undefined
       ? null
@@ -145,9 +296,33 @@ export const threadNotFound = Effect.fn("OrchestratorMcpService.threadNotFound")
     fencingLinkOrigin({ scope, caller: caller ?? undefined }) !== undefined
       ? ""
       : " Thread ids belong to one environment: for a thread on a linked one, find it with `t3_environment_links` and pass its `environmentId` to a tool that takes one.";
+  if (suggested === null && !hasThreadLinks(threadId)) {
+    const bareUuid = bareUuidOf(threadId);
+    if (bareUuid !== null) {
+      const exact = yield* threads.getThreadShell(threadId).pipe(Effect.orElseSucceed(() => null));
+      if (exact === null) {
+        const suffixMatches = yield* findBareUuidMatches(threads, bareUuid).pipe(
+          Effect.orElseSucceed(() => [] as ReadonlyArray<ThreadId>),
+        );
+        if (suffixMatches.length > 1) {
+          const listed = suffixMatches
+            .slice(0, 3)
+            .map((id) => `\`${id}\``)
+            .join(", ");
+          const more = suffixMatches.length > 3 ? `, and ${suffixMatches.length - 3} more` : "";
+          return yield* new OrchestratorMcpFailure({
+            code: "thread_not_found",
+            message: `${message} \`${threadId}\` matches multiple threads (${listed}${more}); pass the full stored \`threadId\` or a \`t3-thread://v2/<environmentId>/<threadId>\` link.${linksHint}`,
+          });
+        }
+      }
+    }
+  }
+  const formHint =
+    suggested === null ? expectedThreadIdFormsHint : ` Did you mean \`${suggested}\`?`;
   return yield* new OrchestratorMcpFailure({
     code: "thread_not_found",
-    message: `${message}${mcpHint}${linksHint}`,
+    message: `${message}${formHint}${linksHint}`,
   });
 });
 
@@ -427,8 +602,10 @@ export const readThread = Effect.fn("mcp.readThread")(function* <
 >(threadId?: ThreadId, fields: ReadonlyArray<K> = [], filter?: ProjectionRecordFilter) {
   const context = yield* readCaller();
   const targetId = yield* resolveThreadId(context, threadId);
-  const shell = yield* context.threads.getThreadShell(targetId).pipe(Effect.mapError(unavailable));
-  if (shell === null || shell.deletedAt !== null) {
+  const shell = yield* resolveThreadShell(context.threads, targetId).pipe(
+    Effect.mapError(unavailable),
+  );
+  if (shell === null) {
     return yield* threadNotFound(
       context.threads,
       context.scope,
@@ -437,7 +614,7 @@ export const readThread = Effect.fn("mcp.readThread")(function* <
     );
   }
   const projection = yield* context.threads
-    .getProjectThreadRecords({ projectId: shell.projectId, threadId: targetId }, fields, {
+    .getProjectThreadRecords({ projectId: shell.projectId, threadId: shell.id }, fields, {
       turnItemTypes: ["user_input_request"],
       ...filter,
     })

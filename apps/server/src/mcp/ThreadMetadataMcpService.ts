@@ -17,7 +17,7 @@ import * as Layer from "effect/Layer";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { firstLineTitle } from "./firstLineTitle.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
-import { threadNotFound } from "./threadAccess.ts";
+import { resolveThreadShell, threadNotFound } from "./threadAccess.ts";
 
 export class ThreadMetadataMcpService extends Context.Service<
   ThreadMetadataMcpService,
@@ -132,17 +132,15 @@ const make = Effect.gen(function* () {
         "Pass threadId: this MCP client is not running inside a T3 thread.",
       );
     }
-    const shell = yield* threadManagement
-      .getThreadShell(threadId)
-      .pipe(
-        Effect.mapError((error) =>
-          failure(
-            "orchestration_error",
-            `Unable to locate thread ${threadId}: ${errorMessage(error)}`,
-          ),
+    const shell = yield* resolveThreadShell(threadManagement, threadId).pipe(
+      Effect.mapError((error) =>
+        failure(
+          "orchestration_error",
+          `Unable to locate thread ${threadId}: ${errorMessage(error)}`,
         ),
-      );
-    if (shell === null || shell.deletedAt !== null) {
+      ),
+    );
+    if (shell === null) {
       return yield* threadNotFound(
         threadManagement,
         scope,
@@ -150,11 +148,12 @@ const make = Effect.gen(function* () {
         `Thread ${threadId} was not found.`,
       );
     }
+    const resolvedThreadId = shell.id;
     const requestKey =
       input.clientRequestId === undefined ? yield* random.uuidV4() : input.clientRequestId;
     const updateCommandId = commandId({
       scope,
-      threadId,
+      threadId: resolvedThreadId,
       action: input.action,
       requestKey,
     });
@@ -162,7 +161,7 @@ const make = Effect.gen(function* () {
       .dispatch(
         metadataCommand({
           commandId: updateCommandId,
-          threadId,
+          threadId: resolvedThreadId,
           update: input,
         }),
       )
@@ -170,7 +169,7 @@ const make = Effect.gen(function* () {
         Effect.mapError((error) =>
           failure(
             "orchestration_error",
-            `Unable to ${input.action} for thread ${threadId}: ${errorMessage(error)}`,
+            `Unable to ${input.action} for thread ${resolvedThreadId}: ${errorMessage(error)}`,
           ),
         ),
       );
@@ -182,12 +181,12 @@ const make = Effect.gen(function* () {
       metadataEvent?.event.type === "thread.metadata-updated"
         ? metadataEvent.event.payload
         : yield* threadManagement
-            .getThreadShell(threadId)
+            .getThreadShell(resolvedThreadId)
             .pipe(Effect.mapError((error) => failure("orchestration_error", errorMessage(error))));
     if (thread === null) {
       return yield* failure(
         "orchestration_error",
-        `Thread ${threadId} metadata update completed without a resultant state.`,
+        `Thread ${resolvedThreadId} metadata update completed without a resultant state.`,
       );
     }
     return resultFromThread({

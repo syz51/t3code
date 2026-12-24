@@ -65,7 +65,7 @@ import * as WorkspaceFolders from "../../../workspace/WorkspaceFolders.ts";
 import * as McpClientInput from "../../McpClientInput.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
-import { threadNotFound } from "../../threadAccess.ts";
+import { resolveThreadShell, threadNotFound } from "../../threadAccess.ts";
 import {
   type ListThreadPullRequestsResult,
   PullRequestArtifactSelector,
@@ -495,11 +495,11 @@ const make = Effect.gen(function* () {
     if (threadId === undefined) {
       return yield* new PullRequestThreadRequiredError({ acceptsThreadId });
     }
-    const thread = yield* engine.getThreadShell(threadId).pipe(
+    const thread = yield* resolveThreadShell(engine, threadId).pipe(
       Effect.map(Option.fromNullishOr),
       Effect.mapError((cause) => new Failure({ cause })),
     );
-    if (Option.isNone(thread) || thread.value.deletedAt !== null) {
+    if (Option.isNone(thread)) {
       return yield* threadNotFound(engine, scope, threadId, `Thread ${threadId} was not found.`);
     }
     return thread.value;
@@ -570,8 +570,16 @@ const make = Effect.gen(function* () {
     if (threadId === undefined) {
       return yield* new PullRequestThreadRequiredError({ acceptsThreadId: true });
     }
+    const resolved = yield* resolveThreadShell(engine, threadId).pipe(
+      Effect.orElseSucceed(() => null),
+    );
     return yield* watches
-      .setWatching({ threadId, target: input, watching, until: input.until })
+      .setWatching({
+        threadId: resolved?.id ?? threadId,
+        target: input,
+        watching,
+        until: input.until,
+      })
       .pipe(
         Effect.map((result) =>
           result.state !== undefined
